@@ -1,0 +1,440 @@
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const parse5 = require('parse5');
+const { catalog, groupNames } = require('./device-catalog');
+const MeasurementArchive = require('./measurement-archive');
+loadEnvFile();
+
+let deviceUrl = new URL(process.env.OEKOFEN_URL || 'http://192.168.1.104');
+let username = process.env.OEKOFEN_USERNAME || '';
+let password = process.env.OEKOFEN_PASSWORD || '';
+const pollInterval = Math.max(15000, Number(process.env.POLL_INTERVAL_MS) || 60000);
+const port = Number(process.env.PORT) || 3000;
+const publicDirectory = path.join(__dirname, 'public');
+const archiveMaxBytes = Math.max(1048576, Number(process.env.ARCHIVE_MAX_BYTES) || 5 * 1024 ** 3);
+const archive = new MeasurementArchive(path.join(__dirname, 'data', 'measurements.sqlite'), archiveMaxBytes);
+const storedDeviceSettings = archive.getDeviceSettings({ url: deviceUrl.href, username, password });
+deviceUrl = new URL(storedDeviceSettings.url);
+username = storedDeviceSettings.username;
+password = storedDeviceSettings.password;
+const powerSources = {
+  standard: 'CAPPL:FA[0].pe_kesselleistung',
+  smart: 'CAPPL:FA[0].pe_kesselleistung_smart',
+  feedSystem: 'CAPPL:FA[0].L_pe_schnecke_sauganlage',
+};
+const deviceSources = [...new Set([...catalog.map((metric) => metric.source), ...Object.values(powerSources)])];
+const chartableKeys = new Set(catalog.map((metric) => metric.key));
+
+const state = {
+  connected: false,
+  metrics: [],
+  fuel: null,
+  updatedAt: null,
+  lastAttemptAt: null,
+  error: 'Warte auf den ersten Abruf.',
+};
+
+function loadEnvFile() {
+  const envPath = path.join(__dirname, '.env');
+  if (!fs.existsSync(envPath)) return;
+
+  for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+    const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (match && process.env[match[1]] === undefined) {
+      process.env[match[1]] = match[2].replace(/^(['"])(.*)\1$/, '$2');
+    }
+  }
+}
+
+function cookieHeader(cookies) {
+  return [...cookies.entries()].map(([name, value]) => `${name}=${value}`).join('; ');
+}
+
+function storeCookies(headers, cookies) {
+  const setCookies = typeof headers.getSetCookie === 'function'
+    ? headers.getSetCookie()
+    : (headers.get('set-cookie') || '').split(/, (?=[^;,]+=)/);
+
+  for (const cookie of setCookies) {
+    const pair = cookie.split(';', 1)[0];
+    const separator = pair.indexOf('=');
+    if (separator > 0) cookies.set(pair.slice(0, separator), pair.slice(separator + 1));
+  }
+}
+
+function findNodes(node, predicate, matches = []) {
+  if (predicate(node)) matches.push(node);
+  for (const child of node.childNodes || []) findNodes(child, predicate, matches);
+  return matches;
+}
+
+function nodeText(node) {
+  if (node.nodeName === '#text') return node.value;
+  return (node.childNodes || []).map(nodeText).join('');
+}
+
+function hasPasswordField(html) {
+  const document = parse5.parse(html);
+  return findNodes(document, (node) => node.tagName === 'input'
+    && (node.attrs || []).some((attribute) => attribute.name === 'name' && attribute.value === 'password')).length > 0;
+}
+
+async function requestWithCookies(url, options, cookies) {
+  let currentUrl = new URL(url, deviceUrl);
+  let method = options.method || 'GET';
+  let body = options.body;
+
+  for (let redirectCount = 0; redirectCount <= 5; redirectCount += 1) {
+    const headers = new Headers(options.headers || {});
+    const cookie = cookieHeader(cookies);
+    if (cookie) headers.set('cookie', cookie);
+
+    const response = await fetch(currentUrl, {
+      method,
+      body,
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10000),
+    });
+    storeCookies(response.headers, cookies);
+
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+    const location = response.headers.get('location');
+    if (!location) return response;
+    const nextUrl = new URL(location, currentUrl);
+    if (nextUrl.origin !== deviceUrl.origin) throw new Error('Das Gerät hat auf eine andere Adresse umgeleitet.');
+    currentUrl = nextUrl;
+    if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === 'POST')) {
+      method = 'GET';
+      body = undefined;
+    }
+  }
+
+  throw new Error('Zu viele Weiterleitungen beim Geräte-Login.');
+}
+
+function parseApiMetrics(payload) {
+  if (!Array.isArray(payload)) throw new Error('Das Gerät hat kein gültiges Messwertformat geliefert.');
+  const values = new Map(payload.map((item) => [item.name, item]));
+
+  return catalog.map((definition) => {
+    const item = values.get(definition.source);
+    if (!item || item.status !== 'OK' || item.value === null || item.value === undefined || item.value === '') {
+      return { ...definition, available: false, value: '–', numericValue: null, textValue: '', unit: '' };
+    }
+
+    const unit = String(item.unitText || '').trim();
+    if (definition.type === 'options') {
+      const options = String(item.formatTexts || '').split('|');
+      const textValue = options[Number(item.value)] || String(item.value);
+      const stateLabels = options.map((option) => option.trim().toLocaleLowerCase('de'));
+      const minimumStates = ['aus', 'off', 'zu', 'closed', 'geschlossen'];
+      const maximumStates = ['ein', 'on', 'auf', 'open', 'offen'];
+      const isBinary = stateLabels.length === 2
+        && stateLabels.some((label) => minimumStates.includes(label))
+        && stateLabels.some((label) => maximumStates.includes(label));
+      const normalizedValue = textValue.trim().toLocaleLowerCase('de');
+      const rawValue = Number(item.value);
+      const isSmallStateSet = stateLabels.length >= 3 && stateLabels.length <= 4
+        && Number.isInteger(rawValue) && rawValue >= 0 && rawValue < stateLabels.length;
+      const numericValue = isBinary
+        ? (maximumStates.includes(normalizedValue) ? 1 : minimumStates.includes(normalizedValue) ? 0 : null)
+        : isSmallStateSet ? rawValue : null;
+      return {
+        ...definition,
+        available: true,
+        binary: isBinary,
+        chartable: numericValue !== null,
+        value: textValue,
+        numericValue,
+        textValue,
+        unit: isBinary ? 'Min/Max' : isSmallStateSet ? 'Stufe' : unit,
+      };
+    }
+
+    const numericValue = Number(item.value) / (Number(item.divisor) || 1);
+    if (!Number.isFinite(numericValue) || (definition.type === 'temperature' && (numericValue < -100 || numericValue > 300))) {
+      return { ...definition, available: false, value: '–', numericValue: null, textValue: '', unit };
+    }
+
+    const textValue = `${new Intl.NumberFormat('de-AT', { maximumFractionDigits: 1 }).format(numericValue)}${unit ? ` ${unit}` : ''}`;
+    return { ...definition, available: true, value: textValue, numericValue, textValue, unit };
+  });
+}
+
+async function pollDevice() {
+  state.lastAttemptAt = new Date().toISOString();
+  if (!username || !password) throw new Error('Bitte OEKOFEN_USERNAME und OEKOFEN_PASSWORD in .env setzen.');
+
+  const cookies = new Map();
+  const loginPage = await requestWithCookies('/login.cgi', {}, cookies);
+  if (!loginPage.ok) throw new Error(`Login-Seite antwortet mit HTTP ${loginPage.status}.`);
+
+  const form = new URLSearchParams({ username, password, language: 'de', submit: '' });
+  const loginResponse = await requestWithCookies('/index.cgi', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      referer: new URL('/login.cgi', deviceUrl).href,
+    },
+    body: form,
+  }, cookies);
+  const loginHtml = await loginResponse.text();
+  if (hasPasswordField(loginHtml)) {
+    throw new Error('Login abgelehnt. Bitte Zugangsdaten in .env pruefen.');
+  }
+
+  const dashboardResponse = await requestWithCookies('/index.cgi', {}, cookies);
+  if (!dashboardResponse.ok) throw new Error(`Datenseite antwortet mit HTTP ${dashboardResponse.status}.`);
+  const dashboardHtml = await dashboardResponse.text();
+  if (hasPasswordField(dashboardHtml)) {
+    throw new Error('Die Sitzung wurde nicht angemeldet. Zugangsdaten oder Login-Ablauf pruefen.');
+  }
+
+  const dataResponse = await requestWithCookies('/?action=get&attr=1', {
+    method: 'POST',
+    headers: {
+      accept: 'application/json, text/javascript, */*; q=0.01',
+      'accept-language': 'de',
+      'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      'x-requested-with': 'XMLHttpRequest',
+    },
+    body: JSON.stringify(deviceSources),
+  }, cookies);
+  if (!dataResponse.ok) throw new Error(`Messwert-Endpunkt antwortet mit HTTP ${dataResponse.status}.`);
+
+  let payload;
+  try {
+    payload = await dataResponse.json();
+  } catch {
+    throw new Error('Messwert-Endpunkt hat keine JSON-Antwort geliefert.');
+  }
+
+  const timestamp = Date.now();
+  const metrics = parseApiMetrics(payload);
+  const values = new Map(payload.map((item) => [item.name, item]));
+  const feedSystem = Number(values.get(powerSources.feedSystem)?.value);
+  const powerSource = feedSystem === 4 ? powerSources.smart : powerSources.standard;
+  const powerValue = values.get(powerSource);
+  const nominalPowerKw = powerValue?.status === 'OK'
+    ? Number(powerValue.value) / (Number(powerValue.divisor) || 1)
+    : 0;
+  const burnerRuntimeHours = metrics.find((metric) => metric.key === 'peBurnerRuntime')?.numericValue;
+  const runtimeUpdate = archive.updateFuelConsumption(burnerRuntimeHours, nominalPowerKw);
+  archive.append(timestamp, metrics);
+  state.connected = true;
+  state.metrics = metrics;
+  const burnerStatus = String(metrics.find((metric) => metric.key === 'peStatus')?.textValue || '').trim().toLocaleLowerCase('de');
+  const burnerActive = ['dauerlauf', 'start', 'zuendung', 'softstart', 'leistungsbrand', 'nachlauf'].includes(burnerStatus);
+  state.fuel = {
+    ...archive.getFuelTracking(),
+    nominalPowerKw,
+    currentPowerKw: burnerActive ? nominalPowerKw : 0,
+    estimatedPower: true,
+    lastRuntimeDeltaHours: runtimeUpdate.deltaHours,
+    lastPollConsumptionKg: runtimeUpdate.consumedKg,
+  };
+  state.updatedAt = new Date(timestamp).toISOString();
+  state.error = metrics.some((metric) => metric.available) ? null : 'Für die abgefragten Messwerte liegen derzeit keine Werte vor.';
+}
+
+let currentPoll;
+async function runPoll() {
+  if (currentPoll) return currentPoll;
+  currentPoll = pollDevice()
+    .catch((error) => {
+      state.connected = false;
+      state.error = error.message || 'Abruf fehlgeschlagen.';
+      console.error(`[${new Date().toISOString()}] ${state.error}`);
+    })
+    .finally(() => { currentPoll = null; });
+  return currentPoll;
+}
+
+function sendJson(response, data, statusCode = 200) {
+  response.writeHead(statusCode, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  response.end(JSON.stringify(data));
+}
+
+async function readJsonBody(request) {
+  let body = '';
+  for await (const chunk of request) {
+    body += chunk;
+    if (body.length > 8192) throw new Error('Anfrageinhalt ist zu groß.');
+  }
+  return JSON.parse(body || '{}');
+}
+
+function sendFile(response, filePath, contentType) {
+  fs.readFile(filePath, (error, contents) => {
+    if (error) {
+      response.writeHead(404);
+      return response.end('Not found');
+    }
+    response.writeHead(200, { 'content-type': contentType, 'cache-control': 'public, max-age=3600' });
+    response.end(contents);
+  });
+}
+
+const server = http.createServer(async (request, response) => {
+  const requestUrl = new URL(request.url, 'http://localhost');
+  if (requestUrl.pathname === '/api/settings' && request.method === 'GET') {
+    return sendJson(response, { url: deviceUrl.href, username, passwordConfigured: Boolean(password) });
+  }
+  if (requestUrl.pathname === '/api/settings' && request.method === 'POST') {
+    let payload;
+    try {
+      payload = await readJsonBody(request);
+    } catch (error) {
+      return sendJson(response, { error: error.message || 'Ungültige JSON-Anfrage.' }, 400);
+    }
+
+    let nextUrl;
+    try {
+      nextUrl = new URL(String(payload.url || ''));
+    } catch {
+      return sendJson(response, { error: 'Bitte eine gültige Anlagen-IP oder URL eingeben.' }, 400);
+    }
+    if (!['http:', 'https:'].includes(nextUrl.protocol) || nextUrl.username || nextUrl.password) {
+      return sendJson(response, { error: 'Erlaubt sind HTTP- oder HTTPS-Adressen ohne Zugangsdaten in der URL.' }, 400);
+    }
+    if (typeof payload.username !== 'string' || !payload.username.trim() || payload.username.length > 128) {
+      return sendJson(response, { error: 'Bitte einen gültigen Benutzernamen eingeben.' }, 400);
+    }
+    if (payload.password !== undefined && (typeof payload.password !== 'string' || payload.password.length > 512)) {
+      return sendJson(response, { error: 'Das Passwort ist ungültig oder zu lang.' }, 400);
+    }
+
+    const nextPassword = payload.password ? payload.password : password;
+    if (!nextPassword) return sendJson(response, { error: 'Bitte ein Passwort eingeben.' }, 400);
+    archive.setDeviceSettings({ url: nextUrl.href, username: payload.username.trim(), password: payload.password || undefined });
+    deviceUrl = nextUrl;
+    username = payload.username.trim();
+    password = nextPassword;
+    await runPoll();
+    return sendJson(response, { url: deviceUrl.href, username, passwordConfigured: true, connected: state.connected, error: state.error });
+  }
+  if (requestUrl.pathname === '/api/ash-reminder' && request.method === 'GET') {
+    return sendJson(response, archive.getFuelTracking());
+  }
+  if (requestUrl.pathname === '/api/ash-reminder' && request.method === 'POST') {
+    let payload;
+    try {
+      payload = await readJsonBody(request);
+    } catch (error) {
+      return sendJson(response, { error: error.message || 'Ungültige JSON-Anfrage.' }, 400);
+    }
+
+    if (payload.action === 'markCleared') {
+      const fuel = archive.markAshCleared();
+      state.fuel = { ...(state.fuel || {}), ...fuel };
+      return sendJson(response, fuel);
+    }
+    if (payload.action === 'setThreshold') {
+      const thresholdKg = Number(payload.thresholdKg);
+      if (!Number.isFinite(thresholdKg) || thresholdKg < 1 || thresholdKg > 100000) {
+        return sendJson(response, { error: 'Die Asche-Schwelle muss zwischen 1 und 100.000 kg liegen.' }, 400);
+      }
+      const current = archive.getFuelTracking();
+      const fuel = archive.setFuelParameters({
+        heatingValueKwhPerKg: current.heatingValueKwhPerKg,
+        efficiencyPercent: current.efficiencyPercent,
+        ashThresholdKg: thresholdKg,
+      });
+      state.fuel = { ...(state.fuel || {}), ...fuel };
+      return sendJson(response, fuel);
+    }
+    return sendJson(response, { error: 'Unbekannte Aktion.' }, 400);
+  }
+  if (requestUrl.pathname === '/api/pellets' && request.method === 'GET') {
+    return sendJson(response, { ...archive.getFuelTracking(), ...(state.fuel || {}) });
+  }
+  if (requestUrl.pathname === '/api/pellets' && request.method === 'POST') {
+    let payload;
+    try {
+      payload = await readJsonBody(request);
+    } catch (error) {
+      return sendJson(response, { error: error.message || 'Ungültige JSON-Anfrage.' }, 400);
+    }
+
+    if (payload.action === 'configure') {
+      const current = archive.getFuelTracking();
+      const heatingValueKwhPerKg = Number(payload.heatingValueKwhPerKg);
+      const efficiencyPercent = Number(payload.efficiencyPercent);
+      if (!Number.isFinite(heatingValueKwhPerKg) || heatingValueKwhPerKg < 1 || heatingValueKwhPerKg > 10) {
+        return sendJson(response, { error: 'Der Heizwert muss zwischen 1 und 10 kWh/kg liegen.' }, 400);
+      }
+      if (!Number.isFinite(efficiencyPercent) || efficiencyPercent < 1 || efficiencyPercent > 100) {
+        return sendJson(response, { error: 'Der Wirkungsgrad muss zwischen 1 und 100 Prozent liegen.' }, 400);
+      }
+      const fuel = archive.setFuelParameters({
+        heatingValueKwhPerKg,
+        efficiencyPercent,
+        ashThresholdKg: current.ashThresholdKg || 0,
+      });
+      state.fuel = { ...(state.fuel || {}), ...fuel };
+      return sendJson(response, fuel);
+    }
+
+    if (payload.action === 'refill') {
+      const amountKg = Number(payload.amountKg);
+      if (!Number.isFinite(amountKg) || amountKg <= 0 || amountKg > 100000) {
+        return sendJson(response, { error: 'Die Nachfüllmenge muss größer als 0 und höchstens 100.000 kg sein.' }, 400);
+      }
+      const fuel = archive.addPelletsRefill(amountKg);
+      state.fuel = { ...(state.fuel || {}), ...fuel };
+      return sendJson(response, fuel);
+    }
+    return sendJson(response, { error: 'Unbekannte Aktion.' }, 400);
+  }
+  if (requestUrl.pathname === '/api/status') {
+    return sendJson(response, {
+      ...state,
+      archive: { sizeBytes: archive.sizeBytes, maxBytes: archiveMaxBytes, rows: archive.rows },
+      fuel: state.fuel || archive.getFuelTracking(),
+      ashReminder: archive.getFuelTracking(),
+    });
+  }
+  if (requestUrl.pathname === '/api/catalog') {
+    return sendJson(response, {
+      groups: groupNames,
+      metrics: catalog.map(({ key, label, type, groups }) => {
+        const live = state.metrics.find((metric) => metric.key === key);
+        return { key, label, type, groups, binary: Boolean(live?.binary), chartable: live?.chartable ?? type !== 'options' };
+      }),
+    });
+  }
+  if (requestUrl.pathname === '/api/history') {
+    const keys = requestUrl.searchParams.getAll('metric').filter((key) => chartableKeys.has(key)).slice(0, 8);
+    const to = Number(requestUrl.searchParams.get('to')) || Date.now();
+    const from = Number(requestUrl.searchParams.get('from')) || to - 24 * 60 * 60 * 1000;
+    const series = Object.fromEntries(keys.map((key) => [key, archive.history(key, from, to)]));
+    return sendJson(response, { from, to, series });
+  }
+  if (requestUrl.pathname === '/api/refresh' && request.method === 'POST') {
+    await runPoll();
+    return sendJson(response, state);
+  }
+
+  if (requestUrl.pathname === '/vendor/chart.umd.js') {
+    return sendFile(response, path.join(__dirname, 'node_modules', 'chart.js', 'dist', 'chart.umd.js'), 'text/javascript; charset=utf-8');
+  }
+
+  const relativePath = requestUrl.pathname === '/' ? 'dashboard.html' : decodeURIComponent(requestUrl.pathname.slice(1));
+  const filePath = path.resolve(publicDirectory, relativePath);
+  if (!filePath.startsWith(`${publicDirectory}${path.sep}`)) {
+    response.writeHead(403);
+    return response.end('Forbidden');
+  }
+
+  const extension = path.extname(filePath);
+  const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
+  sendFile(response, filePath, types[extension] || 'application/octet-stream');
+});
+
+server.listen(port, '127.0.0.1', () => {
+  console.log(`Oekofen-Dashboard: http://127.0.0.1:${port}`);
+  runPoll();
+  setInterval(runPoll, pollInterval);
+});

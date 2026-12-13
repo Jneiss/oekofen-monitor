@@ -1,0 +1,16 @@
+{
+  "name": "oekofen-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lokales Dashboard fuer aktuelle Oekofen-Heizungsdaten",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "chart.js": "^4.6.3",
+    "parse5": "^7.2.1"
+  }
+}

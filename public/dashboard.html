@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#273cde">
+    <title>Ökofen | Anlagenmonitor</title>
+    <link rel="stylesheet" href="/dashboard.css?v=8">
+    <script src="/vendor/chart.umd.js" defer></script>
+    <script src="/dashboard.js?v=9" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Ökofen Anlagenmonitor">
+        <span class="brand-mark" aria-hidden="true">Ö</span>
+        <span>ÖKOFEN <span class="brand-divider">/</span> LIVE</span>
+      </a>
+      <div class="topbar-right">
+        <div class="archive-badge"><span class="archive-glyph" aria-hidden="true">▤</span><span id="archive-size">Archiv wird geladen</span></div>
+        <div class="connection" id="connection" data-state="waiting">
+          <span class="connection-dot" aria-hidden="true"></span>
+          <span id="connection-label">Verbinde mit Anlage</span>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero" aria-labelledby="page-title">
+        <div class="hero-copy">
+          <p class="eyebrow">PELLETKESSEL · HEIZUNGSÜBERSICHT</p>
+          <h1 id="page-title">Anlagenmonitor</h1>
+          <p class="updated">Letzter Abruf <time id="updated-at">Noch keiner</time><span class="updated-separator">·</span>Minütliche Messung</p>
+        </div>
+        <div class="hero-stamp" aria-hidden="true"><span>ÖK</span><i></i><b>26</b></div>
+        <div class="hero-swoosh" aria-hidden="true"></div>
+      </section>
+
+      <div class="notice" id="notice" hidden aria-live="polite"></div>
+
+      <section class="workbench" aria-label="Messwertverlauf">
+        <div class="trend-panel">
+          <div class="panel-heading">
+            <div><p class="section-kicker">ZEITREIHE</p><h2>Verlauf</h2></div>
+            <div class="range-control" role="group" aria-label="Zeitraum auswählen">
+              <button type="button" data-range="3600000">1 Std</button>
+              <button type="button" data-range="86400000" class="is-active">24 Std</button>
+              <button type="button" data-range="604800000">7 Tage</button>
+              <button type="button" data-range="2592000000">30 Tage</button>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="history-chart" aria-label="Zeitverlauf der ausgewählten Messwerte"></canvas>
+            <div class="chart-empty" id="chart-empty">Wähle numerische Messwerte aus. Der Verlauf wächst mit jedem Abruf.</div>
+          </div>
+          <div class="chart-foot"><span>Zeit</span><span id="chart-meta">Noch keine Verlaufspunkte</span><span>Wert</span></div>
+        </div>
+
+        <aside class="series-panel" aria-labelledby="series-title">
+          <div class="panel-heading series-heading">
+            <div><p class="section-kicker">KURVEN</p><h2 id="series-title">Messwerte wählen</h2></div>
+            <span class="selected-count" id="selected-count">0 / 8</span>
+          </div>
+          <div class="picker-toolbar">
+            <div class="picker-tabs" role="tablist" aria-label="Messwertliste">
+              <button type="button" role="tab" aria-selected="true" data-picker-mode="all">Alle</button>
+              <button type="button" role="tab" aria-selected="false" data-picker-mode="favorites">★ Favoriten</button>
+            </div>
+            <label class="search-box"><span class="sr-only">Messwert suchen</span><input id="metric-search" type="search" placeholder="Suchen…" autocomplete="off"></label>
+          </div>
+          <div class="series-list" id="series-list"><p class="loading-copy">Messwerte werden geladen…</p></div>
+          <p class="series-note">Textwerte sind in der Live-Tabelle sichtbar, aber nicht als Kurve darstellbar.</p>
+        </aside>
+      </section>
+
+      <section class="live-section" aria-labelledby="live-title">
+        <div class="live-heading">
+          <div><p class="section-kicker">ANLAGENDATEN</p><h2 id="live-title">Live-Messwerte</h2></div>
+          <span class="live-updated" id="attempt-at">Warte auf ersten Messpunkt</span>
+        </div>
+        <div class="group-tabs" id="group-tabs" role="tablist" aria-label="Messwertgruppe">
+          <button type="button" role="tab" aria-selected="true" data-live-group="Alle">Alle</button>
+        </div>
+        <div class="live-tables" id="live-tables"></div>
+      </section>
+
+      <section class="pellet-panel" aria-labelledby="pellet-title">
+        <div class="pellet-heading">
+          <div><p class="section-kicker">BRENNSTOFF</p><h2 id="pellet-title">Leistung &amp; Pelletbilanz</h2></div>
+          <span class="estimate-badge">Schätzung aus Nennleistung × Brennerzeit</span>
+        </div>
+        <div class="fuel-summary">
+          <div><span>Aktuelle Leistung</span><output id="current-power">– kW</output></div>
+          <div><span>Verbrauch geschätzt</span><output id="pellets-consumed">0 kg</output></div>
+          <div><span>Bestand aus Nachfüllungen</span><output id="pellets-stock">Noch keine Nachfüllung</output></div>
+        </div>
+        <div class="pellet-forms">
+          <form id="fuel-settings-form" class="fuel-settings-form">
+            <label><span>Heizwert (kWh/kg)</span><input id="heating-value" type="number" min="1" max="10" step="0.1" value="4.8" required></label>
+            <label><span>Wirkungsgrad (%)</span><input id="boiler-efficiency" type="number" min="1" max="100" step="1" value="90" required></label>
+            <button type="submit">Werte speichern</button>
+          </form>
+          <form id="pellet-refill-form" class="pellet-refill-form">
+            <label><span>Nachgefüllt (kg)</span><input id="pellet-refill-amount" type="number" min="0.1" step="0.1" inputmode="decimal" required></label>
+            <button type="submit">Nachfüllung buchen</button>
+          </form>
+        </div>
+        <p class="pellet-estimate" id="fuel-estimate-note">Leistung und Verbrauch sind Schätzwerte aus der konfigurierten Kesselleistung und Brennerlaufzeit.</p>
+        <p class="pellet-feedback" id="pellet-feedback" role="status">Verbrauch wird ab dem ersten Messpunkt erfasst.</p>
+      </section>
+
+      <section class="ash-reminder" aria-labelledby="ash-title">
+        <div class="ash-heading">
+          <p class="section-kicker">WARTUNG</p>
+          <h2 id="ash-title">Asche-Erinnerung</h2>
+        </div>
+        <div class="ash-controls">
+          <form id="ash-threshold-form" class="ash-threshold-form">
+            <label for="ash-threshold">Asche entleeren nach (kg Verbrauch)</label>
+            <div class="ash-threshold-entry">
+              <input id="ash-threshold" name="thresholdKg" type="number" min="1" step="1" inputmode="numeric" required>
+              <button type="submit" class="ash-save">Schwelle speichern</button>
+            </div>
+          </form>
+          <div class="ash-countdown" id="ash-countdown" aria-live="polite">
+            <span>Restverbrauch bis zur Entleerung</span>
+            <output id="ash-remaining">Schwelle einstellen</output>
+          </div>
+          <button type="button" class="ash-cleared" id="ash-cleared">Asche geleert</button>
+        </div>
+      </section>
+
+      <details class="settings-panel">
+        <summary>Verbindungseinstellungen</summary>
+        <form id="device-settings-form" class="device-settings-form">
+          <label>
+            <span>Anlagen-IP oder URL</span>
+            <input id="device-url" name="url" type="url" inputmode="url" required>
+          </label>
+          <label>
+            <span>Benutzername</span>
+            <input id="device-username" name="username" type="text" autocomplete="username" required>
+          </label>
+          <label>
+            <span>Passwort</span>
+            <input id="device-password" name="password" type="password" autocomplete="new-password" placeholder="Leer lassen, um es beizubehalten">
+          </label>
+          <div class="device-settings-actions">
+            <button type="submit" id="device-settings-save">Verbindung speichern</button>
+            <span id="device-settings-feedback" role="status">Passwort bleibt lokal auf diesem Gerät.</span>
+          </div>
+        </form>
+      </details>
+
+      <footer class="footnote"><span>Direktabruf im lokalen Netzwerk</span><span>Archiv überschreibt älteste Daten bei 5 GB</span></footer>
+    </main>
+  </body>
+</html>
