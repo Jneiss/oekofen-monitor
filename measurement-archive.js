@@ -110,30 +110,38 @@ class MeasurementArchive {
     };
     const heatingValueKwhPerKg = readNumber('heatingValueKwhPerKg', 4.8);
     const efficiencyPercent = readNumber('boilerEfficiencyPercent', 90);
+    const kgPerRunningMinute = readNumber('kgPerRunningMinute');
     const totalRefilledKg = readNumber('pelletsTotalRefilledKg');
     const totalConsumedKg = readNumber('pelletsTotalConsumedKg');
+    const stockConfigured = readNumber('pelletsStockConfigured') === 1;
     const ashThresholdKg = readNumber('ashThresholdKg');
     const ashConsumedBaselineKg = readNumber('ashConsumedBaselineKg');
+    const ashEmail = this.getSetting.get('ashEmail')?.value || '';
+    const ashEmailSent = readNumber('ashEmailSent') === 1;
     const consumedSinceAshKg = Math.max(0, totalConsumedKg - ashConsumedBaselineKg);
     const lastClearedAt = readNumber('ashLastClearedAt') || null;
 
     return {
       heatingValueKwhPerKg,
       efficiencyPercent,
+      kgPerRunningMinute,
       totalRefilledKg,
       totalConsumedKg,
-      remainingStockKg: totalRefilledKg > 0 ? Math.max(0, totalRefilledKg - totalConsumedKg) : null,
+      remainingStockKg: totalRefilledKg > 0 || stockConfigured ? Math.max(0, totalRefilledKg - totalConsumedKg) : null,
       ashThresholdKg: ashThresholdKg > 0 ? ashThresholdKg : null,
       consumedSinceAshKg,
       remainingUntilAshKg: ashThresholdKg > 0 ? Math.max(0, ashThresholdKg - consumedSinceAshKg) : null,
       ashDue: ashThresholdKg > 0 && consumedSinceAshKg >= ashThresholdKg,
       lastClearedAt,
+      ashEmail,
+      ashEmailSent,
     };
   }
 
-  setFuelParameters({ heatingValueKwhPerKg, efficiencyPercent, ashThresholdKg }) {
+  setFuelParameters({ heatingValueKwhPerKg, efficiencyPercent, kgPerRunningMinute, ashThresholdKg }) {
     this.setSetting.run('heatingValueKwhPerKg', String(heatingValueKwhPerKg));
     this.setSetting.run('boilerEfficiencyPercent', String(efficiencyPercent));
+    if (kgPerRunningMinute !== undefined) this.setSetting.run('kgPerRunningMinute', String(kgPerRunningMinute));
     this.setSetting.run('ashThresholdKg', String(ashThresholdKg));
     return this.getFuelTracking();
   }
@@ -145,28 +153,64 @@ class MeasurementArchive {
     return this.getFuelTracking();
   }
 
-  updateFuelConsumption(burnerRuntimeHours, nominalPowerKw) {
+  setPelletStock(stockKg) {
+    const totalConsumedKg = Number(this.getSetting.get('pelletsTotalConsumedKg')?.value) || 0;
+    this.setSetting.run('pelletsTotalRefilledKg', String(totalConsumedKg + stockKg));
+    this.setSetting.run('pelletsStockConfigured', '1');
+    return this.getFuelTracking();
+  }
+
+  updateFuelConsumption(burnerRuntimeHours, feedTime, pauseTime) {
+    const readDuration = (value) => {
+      if (value === null || value === undefined || value === '') return null;
+      const duration = Number(value);
+      return Number.isFinite(duration) && duration >= 0 ? duration : null;
+    };
+    const feed = readDuration(feedTime);
+    const pause = readDuration(pauseTime);
+    const dutyCycle = feed === null || pause === null
+      ? null
+      : feed + pause > 0 ? feed / (feed + pause) : 0;
     const runtime = Number(burnerRuntimeHours);
-    const power = Number(nominalPowerKw);
-    if (!Number.isFinite(runtime) || runtime < 0) return { deltaHours: 0, consumedKg: 0 };
+    if (!Number.isFinite(runtime) || runtime < 0) return { deltaHours: 0, dutyCycle, consumedKg: 0 };
 
     const previousRuntime = this.getSetting.get('lastBurnerRuntimeHours');
     this.setSetting.run('lastBurnerRuntimeHours', String(runtime));
-    if (!previousRuntime || !Number.isFinite(power) || power <= 0) return { deltaHours: 0, consumedKg: 0 };
+    if (!previousRuntime) return { deltaHours: 0, dutyCycle, consumedKg: 0 };
 
     const deltaHours = runtime - Number(previousRuntime.value);
-    if (!Number.isFinite(deltaHours) || deltaHours <= 0) return { deltaHours: 0, consumedKg: 0 };
+    if (!Number.isFinite(deltaHours) || deltaHours <= 0) return { deltaHours: 0, dutyCycle, consumedKg: 0 };
+    if (dutyCycle === null) return { deltaHours, dutyCycle, consumedKg: 0 };
+
     const fuel = this.getFuelTracking();
-    const consumedKg = deltaHours * power / (fuel.heatingValueKwhPerKg * fuel.efficiencyPercent / 100);
+    const consumedKg = deltaHours * 60 * dutyCycle * fuel.kgPerRunningMinute;
+    if (!Number.isFinite(consumedKg) || consumedKg <= 0) return { deltaHours, dutyCycle, consumedKg: 0 };
     const totalConsumedKg = fuel.totalConsumedKg + consumedKg;
     this.setSetting.run('pelletsTotalConsumedKg', String(totalConsumedKg));
-    return { deltaHours, consumedKg };
+    return { deltaHours, dutyCycle, consumedKg };
   }
 
   markAshCleared(timestamp = Date.now()) {
     const fuel = this.getFuelTracking();
     this.setSetting.run('ashConsumedBaselineKg', String(fuel.totalConsumedKg));
     this.setSetting.run('ashLastClearedAt', String(timestamp));
+    this.setSetting.run('ashEmailSent', '0');
+    return this.getFuelTracking();
+  }
+
+  setAshReminder({ thresholdKg, email }) {
+    const current = this.getFuelTracking();
+    const normalizedEmail = email.trim();
+    this.setSetting.run('ashThresholdKg', String(thresholdKg));
+    this.setSetting.run('ashEmail', normalizedEmail);
+    if (current.ashThresholdKg !== thresholdKg || current.ashEmail !== normalizedEmail) {
+      this.setSetting.run('ashEmailSent', '0');
+    }
+    return this.getFuelTracking();
+  }
+
+  markAshEmailSent() {
+    this.setSetting.run('ashEmailSent', '1');
     return this.getFuelTracking();
   }
 

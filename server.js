@@ -1,9 +1,14 @@
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
+const nodemailer = require('nodemailer');
 const parse5 = require('parse5');
 const { catalog, groupNames } = require('./device-catalog');
+const createAshEmailNotifier = require('./ash-email-notifier');
+const createAshTestEmailSender = require('./ash-test-email');
 const MeasurementArchive = require('./measurement-archive');
+const createSmtpTransport = require('./smtp-transport');
+const { updateEnvFileValue } = require('./outlook-oauth');
 loadEnvFile();
 
 let deviceUrl = new URL(process.env.OEKOFEN_URL || 'http://192.168.1.104');
@@ -14,17 +19,41 @@ const port = Number(process.env.PORT) || 3000;
 const publicDirectory = path.join(__dirname, 'public');
 const archiveMaxBytes = Math.max(1048576, Number(process.env.ARCHIVE_MAX_BYTES) || 5 * 1024 ** 3);
 const archive = new MeasurementArchive(path.join(__dirname, 'data', 'measurements.sqlite'), archiveMaxBytes);
+const smtpFrom = process.env.SMTP_FROM || process.env.SMTP_USER || '';
+const mailTransport = createSmtpTransport(nodemailer, process.env, {
+  persistRefreshToken: (refreshToken) => {
+    updateEnvFileValue(path.join(__dirname, '.env'), 'SMTP_OAUTH_REFRESH_TOKEN', refreshToken);
+    process.env.SMTP_OAUTH_REFRESH_TOKEN = refreshToken;
+  },
+});
+const sendConfiguredMail = mailTransport ? async (message) => {
+  const result = await mailTransport.sendMail({ from: smtpFrom, ...message });
+  const accepted = result.accepted?.some((address) => String(address).toLowerCase() === message.to.toLowerCase());
+  if (!accepted || result.rejected?.some((address) => String(address).toLowerCase() === message.to.toLowerCase())) {
+    throw new Error('Der SMTP-Server hat die Empfängeradresse nicht angenommen.');
+  }
+} : null;
+const sendAshTestEmail = createAshTestEmailSender(sendConfiguredMail);
+let ashEmailError = null;
+const notifyAshEmail = createAshEmailNotifier({
+  archive,
+  sendMail: sendConfiguredMail,
+});
 const storedDeviceSettings = archive.getDeviceSettings({ url: deviceUrl.href, username, password });
 deviceUrl = new URL(storedDeviceSettings.url);
 username = storedDeviceSettings.username;
 password = storedDeviceSettings.password;
-const powerSources = {
-  standard: 'CAPPL:FA[0].pe_kesselleistung',
-  smart: 'CAPPL:FA[0].pe_kesselleistung_smart',
-  feedSystem: 'CAPPL:FA[0].L_pe_schnecke_sauganlage',
-};
-const deviceSources = [...new Set([...catalog.map((metric) => metric.source), ...Object.values(powerSources)])];
-const chartableKeys = new Set(catalog.map((metric) => metric.key));
+const powerMetric = { key: 'estimatedPower', label: 'Leistung', type: 'number', groups: ['Leistung'], unit: 'kW', chartable: true };
+const deviceSources = [...new Set(catalog.map((metric) => metric.source))];
+const chartableKeys = new Set([...catalog.map((metric) => metric.key), powerMetric.key]);
+
+function withAshEmailStatus(reminder) {
+  return {
+    ...reminder,
+    emailDeliveryConfigured: Boolean(mailTransport),
+    ashEmailError,
+  };
+}
 
 const state = {
   connected: false,
@@ -163,6 +192,14 @@ function parseApiMetrics(payload) {
   });
 }
 
+function estimateThermalPowerKw(dutyCycle, fuel) {
+  if (!Number.isFinite(dutyCycle)) return null;
+  if (dutyCycle === 0) return 0;
+  if (!Number.isFinite(fuel.kgPerRunningMinute) || fuel.kgPerRunningMinute <= 0) return null;
+  return dutyCycle * fuel.kgPerRunningMinute * 60
+    * fuel.heatingValueKwhPerKg * fuel.efficiencyPercent / 100;
+}
+
 async function pollDevice() {
   state.lastAttemptAt = new Date().toISOString();
   if (!username || !password) throw new Error('Bitte OEKOFEN_USERNAME und OEKOFEN_PASSWORD in .env setzen.');
@@ -213,30 +250,49 @@ async function pollDevice() {
 
   const timestamp = Date.now();
   const metrics = parseApiMetrics(payload);
-  const values = new Map(payload.map((item) => [item.name, item]));
-  const feedSystem = Number(values.get(powerSources.feedSystem)?.value);
-  const powerSource = feedSystem === 4 ? powerSources.smart : powerSources.standard;
-  const powerValue = values.get(powerSource);
-  const nominalPowerKw = powerValue?.status === 'OK'
-    ? Number(powerValue.value) / (Number(powerValue.divisor) || 1)
-    : 0;
   const burnerRuntimeHours = metrics.find((metric) => metric.key === 'peBurnerRuntime')?.numericValue;
-  const runtimeUpdate = archive.updateFuelConsumption(burnerRuntimeHours, nominalPowerKw);
+  const feedTime = metrics.find((metric) => metric.key === 'peFeedTime');
+  const pauseTime = metrics.find((metric) => metric.key === 'pePauseTime');
+  const runtimeUpdate = archive.updateFuelConsumption(
+    burnerRuntimeHours,
+    feedTime?.available ? feedTime.numericValue : null,
+    pauseTime?.available ? pauseTime.numericValue : null,
+  );
+  const fuelTracking = archive.getFuelTracking();
+  const currentPowerKw = estimateThermalPowerKw(runtimeUpdate.dutyCycle, fuelTracking);
+  const powerAvailable = Number.isFinite(currentPowerKw);
+  const estimatedPower = {
+    ...powerMetric,
+    available: powerAvailable,
+    value: powerAvailable ? `${new Intl.NumberFormat('de-AT', { maximumFractionDigits: 1 }).format(currentPowerKw)} kW` : '–',
+    numericValue: powerAvailable ? currentPowerKw : null,
+    textValue: powerAvailable ? String(currentPowerKw) : '',
+  };
+  metrics.push(estimatedPower);
   archive.append(timestamp, metrics);
   state.connected = true;
   state.metrics = metrics;
-  const burnerStatus = String(metrics.find((metric) => metric.key === 'peStatus')?.textValue || '').trim().toLocaleLowerCase('de');
-  const burnerActive = ['dauerlauf', 'start', 'zuendung', 'softstart', 'leistungsbrand', 'nachlauf'].includes(burnerStatus);
   state.fuel = {
-    ...archive.getFuelTracking(),
-    nominalPowerKw,
-    currentPowerKw: burnerActive ? nominalPowerKw : 0,
+    ...withAshEmailStatus(archive.getFuelTracking()),
+    currentPowerKw,
+    feedDutyCycle: runtimeUpdate.dutyCycle,
     estimatedPower: true,
     lastRuntimeDeltaHours: runtimeUpdate.deltaHours,
     lastPollConsumptionKg: runtimeUpdate.consumedKg,
   };
   state.updatedAt = new Date(timestamp).toISOString();
   state.error = metrics.some((metric) => metric.available) ? null : 'Für die abgefragten Messwerte liegen derzeit keine Werte vor.';
+}
+
+async function attemptAshEmailReminder() {
+  const emailResult = await notifyAshEmail();
+  if (emailResult.error) {
+    ashEmailError = emailResult.error.message || 'E-Mail konnte nicht gesendet werden.';
+    console.error(`[${new Date().toISOString()}] Asche-Erinnerung: ${ashEmailError}`);
+  } else if (emailResult.sent) {
+    ashEmailError = null;
+  }
+  if (state.fuel) state.fuel = { ...state.fuel, ...withAshEmailStatus(archive.getFuelTracking()) };
 }
 
 let currentPoll;
@@ -248,6 +304,7 @@ async function runPoll() {
       state.error = error.message || 'Abruf fehlgeschlagen.';
       console.error(`[${new Date().toISOString()}] ${state.error}`);
     })
+    .then(attemptAshEmailReminder)
     .finally(() => { currentPoll = null; });
   return currentPoll;
 }
@@ -316,7 +373,7 @@ const server = http.createServer(async (request, response) => {
     return sendJson(response, { url: deviceUrl.href, username, passwordConfigured: true, connected: state.connected, error: state.error });
   }
   if (requestUrl.pathname === '/api/ash-reminder' && request.method === 'GET') {
-    return sendJson(response, archive.getFuelTracking());
+    return sendJson(response, withAshEmailStatus(archive.getFuelTracking()));
   }
   if (requestUrl.pathname === '/api/ash-reminder' && request.method === 'POST') {
     let payload;
@@ -326,24 +383,43 @@ const server = http.createServer(async (request, response) => {
       return sendJson(response, { error: error.message || 'Ungültige JSON-Anfrage.' }, 400);
     }
 
+    if (payload.action === 'testEmail') {
+      const email = typeof payload.email === 'string' ? payload.email.trim() : '';
+      if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return sendJson(response, { error: 'Bitte eine gültige E-Mail-Adresse eingeben.' }, 400);
+      }
+      if (!mailTransport) {
+        return sendJson(response, { error: 'SMTP-Versand ist nicht konfiguriert.' }, 503);
+      }
+      try {
+        return sendJson(response, await sendAshTestEmail(email));
+      } catch (error) {
+        return sendJson(response, { error: error.message || 'Test-E-Mail konnte nicht gesendet werden.' }, 502);
+      }
+    }
+
     if (payload.action === 'markCleared') {
       const fuel = archive.markAshCleared();
+      ashEmailError = null;
       state.fuel = { ...(state.fuel || {}), ...fuel };
-      return sendJson(response, fuel);
+      return sendJson(response, withAshEmailStatus(fuel));
     }
     if (payload.action === 'setThreshold') {
       const thresholdKg = Number(payload.thresholdKg);
       if (!Number.isFinite(thresholdKg) || thresholdKg < 1 || thresholdKg > 100000) {
         return sendJson(response, { error: 'Die Asche-Schwelle muss zwischen 1 und 100.000 kg liegen.' }, 400);
       }
-      const current = archive.getFuelTracking();
-      const fuel = archive.setFuelParameters({
-        heatingValueKwhPerKg: current.heatingValueKwhPerKg,
-        efficiencyPercent: current.efficiencyPercent,
-        ashThresholdKg: thresholdKg,
-      });
+      if (typeof payload.email !== 'string') {
+        return sendJson(response, { error: 'Bitte eine E-Mail-Adresse eingeben oder das Feld leer lassen.' }, 400);
+      }
+      const email = payload.email.trim();
+      if (email.length > 254 || (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
+        return sendJson(response, { error: 'Bitte eine gültige E-Mail-Adresse eingeben.' }, 400);
+      }
+      const fuel = archive.setAshReminder({ thresholdKg, email });
+      ashEmailError = null;
       state.fuel = { ...(state.fuel || {}), ...fuel };
-      return sendJson(response, fuel);
+      return sendJson(response, withAshEmailStatus(fuel));
     }
     return sendJson(response, { error: 'Unbekannte Aktion.' }, 400);
   }
@@ -362,19 +438,30 @@ const server = http.createServer(async (request, response) => {
       const current = archive.getFuelTracking();
       const heatingValueKwhPerKg = Number(payload.heatingValueKwhPerKg);
       const efficiencyPercent = Number(payload.efficiencyPercent);
+      const kgPerRunningMinute = Number(payload.kgPerRunningMinute);
       if (!Number.isFinite(heatingValueKwhPerKg) || heatingValueKwhPerKg < 1 || heatingValueKwhPerKg > 10) {
         return sendJson(response, { error: 'Der Heizwert muss zwischen 1 und 10 kWh/kg liegen.' }, 400);
       }
       if (!Number.isFinite(efficiencyPercent) || efficiencyPercent < 1 || efficiencyPercent > 100) {
         return sendJson(response, { error: 'Der Wirkungsgrad muss zwischen 1 und 100 Prozent liegen.' }, 400);
       }
+      if (!Number.isFinite(kgPerRunningMinute) || kgPerRunningMinute < 0 || kgPerRunningMinute > 100) {
+        return sendJson(response, { error: 'Die Schneckenförderung muss zwischen 0 und 100 kg pro Laufminute liegen.' }, 400);
+      }
       const fuel = archive.setFuelParameters({
         heatingValueKwhPerKg,
         efficiencyPercent,
+        kgPerRunningMinute,
         ashThresholdKg: current.ashThresholdKg || 0,
       });
-      state.fuel = { ...(state.fuel || {}), ...fuel };
-      return sendJson(response, fuel);
+      const feedDutyCycle = state.fuel?.feedDutyCycle ?? null;
+      state.fuel = {
+        ...(state.fuel || {}),
+        ...fuel,
+        currentPowerKw: estimateThermalPowerKw(feedDutyCycle, fuel),
+        feedDutyCycle,
+      };
+      return sendJson(response, state.fuel);
     }
 
     if (payload.action === 'refill') {
@@ -386,23 +473,32 @@ const server = http.createServer(async (request, response) => {
       state.fuel = { ...(state.fuel || {}), ...fuel };
       return sendJson(response, fuel);
     }
+    if (payload.action === 'setStock') {
+      const stockKg = Number(payload.stockKg);
+      if (!Number.isFinite(stockKg) || stockKg < 0 || stockKg > 100000) {
+        return sendJson(response, { error: 'Der Bestand muss zwischen 0 und 100.000 kg liegen.' }, 400);
+      }
+      const fuel = archive.setPelletStock(stockKg);
+      state.fuel = { ...(state.fuel || {}), ...fuel };
+      return sendJson(response, fuel);
+    }
     return sendJson(response, { error: 'Unbekannte Aktion.' }, 400);
   }
   if (requestUrl.pathname === '/api/status') {
     return sendJson(response, {
       ...state,
       archive: { sizeBytes: archive.sizeBytes, maxBytes: archiveMaxBytes, rows: archive.rows },
-      fuel: state.fuel || archive.getFuelTracking(),
-      ashReminder: archive.getFuelTracking(),
+      fuel: withAshEmailStatus(state.fuel || archive.getFuelTracking()),
+      ashReminder: withAshEmailStatus(archive.getFuelTracking()),
     });
   }
   if (requestUrl.pathname === '/api/catalog') {
     return sendJson(response, {
-      groups: groupNames,
-      metrics: catalog.map(({ key, label, type, groups }) => {
+      groups: [...groupNames, powerMetric.groups[0]],
+      metrics: [...catalog.map(({ key, label, type, groups }) => {
         const live = state.metrics.find((metric) => metric.key === key);
         return { key, label, type, groups, binary: Boolean(live?.binary), chartable: live?.chartable ?? type !== 'options' };
-      }),
+      }), { ...powerMetric, binary: false }],
     });
   }
   if (requestUrl.pathname === '/api/history') {
@@ -429,12 +525,12 @@ const server = http.createServer(async (request, response) => {
   }
 
   const extension = path.extname(filePath);
-  const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
+  const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
   sendFile(response, filePath, types[extension] || 'application/octet-stream');
 });
 
-server.listen(port, '127.0.0.1', () => {
-  console.log(`Oekofen-Dashboard: http://127.0.0.1:${port}`);
+server.listen(port, '0.0.0.0', () => {
+  console.log(`Oekofen-Dashboard: http://0.0.0.0:${port}`);
   runPoll();
   setInterval(runPoll, pollInterval);
 });

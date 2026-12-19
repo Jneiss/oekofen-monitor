@@ -2,18 +2,25 @@ const connection = document.querySelector('#connection');
 const notice = document.querySelector('#notice');
 const catalogByKey = new Map();
 const liveCells = new Map();
-const chartColors = ['#ff644f', '#273cde', '#08a89b', '#e3a817', '#9d4edd', '#2798d2', '#d13b8a', '#648d16'];
+const chartColors = ['#19b77a', '#8b5cf6', '#ef476f', '#f59e25', '#32a9e8', '#f472b6', '#10a981', '#a78bfa'];
 const favoriteKeys = new Set(loadLocalList('oekofen-monitor-favorites'));
 const selectedKeys = new Set(loadLocalList('oekofen-monitor-selected'));
 const hiddenMetricKeys = new Set(loadLocalList('oekofen-monitor-hidden'));
+const chartVisibility = createChartVisibility(loadLocalList('oekofen-monitor-chart-hidden'));
 let interfaceReady = false;
 let ashReminder = null;
+let ashEmailTestStatus = null;
+let ashEmailTestPending = false;
+let ashEmailInputDirty = false;
 let groups = [];
 let chart;
 let pickerMode = 'all';
-let activeRange = 86400000;
+let chartRenderId = 0;
 let lastUpdatedAt = null;
 let latestStatus;
+const minChartRange = 60000;
+const maxChartRange = 365 * 86400000;
+const chartViewport = createChartViewport(86400000, minChartRange, maxChartRange);
 
 function loadLocalList(key) {
   try {
@@ -50,27 +57,120 @@ function formatKg(value) {
   return new Intl.NumberFormat('de-AT', { maximumFractionDigits: 1 }).format(Number(value) || 0);
 }
 
+function formatRate(value) {
+  return new Intl.NumberFormat('de-AT', { maximumFractionDigits: 3 }).format(Number(value) || 0);
+}
+
+let screwCalculatorResult = null;
+
+function updateScrewCalculatorMetrics(metrics) {
+  const liveValues = [
+    ['peFeedTime', '#calculator-feed-time'],
+    ['pePauseTime', '#calculator-pause-time'],
+  ];
+  for (const [key, selector] of liveValues) {
+    const metric = metrics.find((item) => item.key === key);
+    const input = document.querySelector(selector);
+    if (metric?.available && !input.dataset.manualOverride
+      && document.activeElement !== input && input.value !== String(metric.numericValue)) {
+      input.value = metric.numericValue;
+      invalidateScrewCalculator();
+    }
+  }
+}
+
+function invalidateScrewCalculator() {
+  screwCalculatorResult = null;
+  document.querySelector('#screw-calculator-apply').disabled = true;
+  document.querySelector('#screw-calculator-output').textContent = 'Werte geändert – bitte neu berechnen';
+}
+
+function handleScrewCalculatorInput(event) {
+  if (event.target.id === 'calculator-feed-time' || event.target.id === 'calculator-pause-time') {
+    event.target.dataset.manualOverride = 'true';
+  }
+  invalidateScrewCalculator();
+}
+
+function handleScrewCalculatorSubmit(event) {
+  event.preventDefault();
+  const result = window.calculateScrewFeedRate({
+    nominalPowerKw: Number(document.querySelector('#calculator-nominal-power').value),
+    powerPercent: Number(document.querySelector('#calculator-power-percent').value),
+    feedTime: Number(document.querySelector('#calculator-feed-time').value),
+    pauseTime: Number(document.querySelector('#calculator-pause-time').value),
+    heatingValueKwhPerKg: Number(document.querySelector('#heating-value').value),
+    efficiencyPercent: Number(document.querySelector('#boiler-efficiency').value),
+  });
+  if (!result) {
+    screwCalculatorResult = null;
+    document.querySelector('#screw-calculator-output').textContent = 'Keine Berechnung möglich';
+    document.querySelector('#screw-calculator-details').textContent = 'Bitte gültige Werte eingeben; bei 0/0 findet keine Förderung statt.';
+    document.querySelector('#screw-calculator-apply').disabled = true;
+    return;
+  }
+
+  screwCalculatorResult = result;
+  document.querySelector('#screw-calculator-output').textContent = `≈ ${formatRate(result.kgPerRunningMinute)} kg/Laufminute`;
+  document.querySelector('#screw-calculator-details').textContent = `Schnecke läuft ${formatRate(result.screwMinutesPerBurnerHour)} min je Brennerstunde (${formatKg(result.dutyCycle * 100)} %); geschätzte Wärmeleistung ${formatKg(result.thermalPowerKw)} kW.`;
+  document.querySelector('#screw-calculator-apply').disabled = false;
+}
+
+function applyScrewFeedRate() {
+  if (!screwCalculatorResult) return;
+  document.querySelector('#kg-per-running-minute').value = screwCalculatorResult.kgPerRunningMinute.toFixed(3);
+  showPelletFeedback('Berechneter Wert übernommen. Zum Speichern anschließend „Werte speichern“ drücken.');
+}
+
 function renderFuelTracking(fuel) {
   if (!fuel) return;
-  document.querySelector('#current-power').textContent = `${formatKg(fuel.currentPowerKw)} kW`;
+  document.querySelector('#current-power').textContent = Number.isFinite(fuel.currentPowerKw)
+    ? `${formatKg(fuel.currentPowerKw)} kW`
+    : '– kW';
   document.querySelector('#pellets-consumed').textContent = `${formatKg(fuel.totalConsumedKg)} kg`;
-  document.querySelector('#pellets-stock').textContent = fuel.remainingStockKg === null
-    ? 'Noch keine Nachfüllung'
-    : `${formatKg(fuel.remainingStockKg)} kg`;
-  document.querySelector('#fuel-estimate-note').textContent = fuel.nominalPowerKw > 0
-    ? `Geschätzt mit ${formatKg(fuel.nominalPowerKw)} kW Nennleistung, Brennerlaufzeit und ${formatKg(fuel.efficiencyPercent)} % Wirkungsgrad.`
-    : 'Nennleistung oder Brennerlaufzeit vom Gerät noch nicht verfügbar.';
+  const stockInput = document.querySelector('#pellets-stock');
+  if (document.activeElement !== stockInput) {
+    stockInput.value = fuel.remainingStockKg === null ? '' : Number(fuel.remainingStockKg.toFixed(1));
+  }
+  document.querySelector('#fuel-estimate-note').textContent = !Number.isFinite(fuel.feedDutyCycle)
+    ? 'Einschub- oder Pausenzeit vom Gerät nicht verfügbar.'
+    : fuel.feedDutyCycle === 0
+      ? 'Einschubzeit und Pausenzeit sind 0: aktuell keine Pelletförderung.'
+      : fuel.kgPerRunningMinute > 0
+        ? `Geschätzt mit ${formatRate(fuel.kgPerRunningMinute)} kg je Schneckenlaufminute, ${formatKg(fuel.feedDutyCycle * 100)} % Einschubanteil, ${formatKg(fuel.heatingValueKwhPerKg)} kWh/kg und ${formatKg(fuel.efficiencyPercent)} % Wirkungsgrad.`
+        : 'Fördermenge je Schneckenlaufminute noch nicht kalibriert; Verbrauch und Leistung werden nicht geschätzt.';
 
   const heatingValue = document.querySelector('#heating-value');
   const efficiency = document.querySelector('#boiler-efficiency');
+  const feedRate = document.querySelector('#kg-per-running-minute');
   if (document.activeElement !== heatingValue) heatingValue.value = fuel.heatingValueKwhPerKg;
   if (document.activeElement !== efficiency) efficiency.value = fuel.efficiencyPercent;
+  if (document.activeElement !== feedRate) feedRate.value = fuel.kgPerRunningMinute || '';
 }
 
 function renderAshReminder(reminder) {
   ashReminder = reminder;
   const input = document.querySelector('#ash-threshold');
   if (document.activeElement !== input) input.value = reminder.ashThresholdKg || '';
+  const emailInput = document.querySelector('#ash-email');
+  if (!ashEmailInputDirty && document.activeElement !== emailInput) emailInput.value = reminder.ashEmail || '';
+  const emailNote = document.querySelector('#ash-email-note');
+  if (ashEmailTestStatus) {
+    emailNote.textContent = ashEmailTestStatus.message;
+    emailNote.dataset.kind = ashEmailTestStatus.kind;
+  } else {
+    emailNote.textContent = !reminder.ashEmail
+      ? 'E-Mail ist optional. SMTP-Zugangsdaten werden serverseitig in .env eingerichtet.'
+      : !reminder.emailDeliveryConfigured
+        ? 'Empfänger gespeichert. Für den Versand SMTP_HOST, SMTP_FROM und gegebenenfalls SMTP-Zugangsdaten in .env konfigurieren.'
+        : reminder.ashEmailError
+          ? `E-Mail-Versand fehlgeschlagen; es wird erneut versucht: ${reminder.ashEmailError}`
+          : reminder.ashEmailSent
+            ? `Erinnerungs-E-Mail an ${reminder.ashEmail} wurde für diesen Leerungszyklus gesendet.`
+            : `Bei erreichter Schwelle wird einmalig eine E-Mail an ${reminder.ashEmail} gesendet.`;
+    emailNote.dataset.kind = reminder.ashEmailError ? 'error' : '';
+  }
+  updateAshEmailTestButton();
 
   const countdown = document.querySelector('#ash-countdown');
   const section = document.querySelector('.ash-reminder');
@@ -107,22 +207,22 @@ async function saveFuelSettings(event) {
       action: 'configure',
       heatingValueKwhPerKg: Number(document.querySelector('#heating-value').value),
       efficiencyPercent: Number(document.querySelector('#boiler-efficiency').value),
+      kgPerRunningMinute: Number(document.querySelector('#kg-per-running-minute').value),
     });
     renderFuelTracking({ ...latestStatus?.fuel, ...fuel });
-    showPelletFeedback('Heizwert und Wirkungsgrad gespeichert.');
+    showPelletFeedback('Heizwert, Wirkungsgrad und Schneckenförderung gespeichert.');
   } catch (error) {
     showPelletFeedback(error.message, true);
   }
 }
 
-async function addPelletRefill(event) {
+async function savePelletStock(event) {
   event.preventDefault();
-  const input = document.querySelector('#pellet-refill-amount');
+  const input = document.querySelector('#pellets-stock');
   try {
-    const fuel = await postJson('/api/pellets', { action: 'refill', amountKg: Number(input.value) });
+    const fuel = await postJson('/api/pellets', { action: 'setStock', stockKg: Number(input.value) });
     renderFuelTracking({ ...latestStatus?.fuel, ...fuel });
-    input.value = '';
-    showPelletFeedback('Nachfüllung gebucht.');
+    showPelletFeedback('Bestand gespeichert.');
   } catch (error) {
     showPelletFeedback(error.message, true);
   }
@@ -134,12 +234,36 @@ async function saveAshThreshold(event) {
     const reminder = await postJson('/api/ash-reminder', {
       action: 'setThreshold',
       thresholdKg: Number(document.querySelector('#ash-threshold').value),
+      email: document.querySelector('#ash-email').value.trim(),
     });
+    ashEmailInputDirty = false;
     renderAshReminder(reminder);
   } catch (error) {
     notice.hidden = false;
     notice.dataset.kind = 'error';
     notice.textContent = error.message;
+  }
+}
+
+function updateAshEmailTestButton() {
+  const input = document.querySelector('#ash-email');
+  const button = document.querySelector('#ash-email-test');
+  button.disabled = ashEmailTestPending || !input.value.trim() || !input.checkValidity();
+}
+
+async function testAshEmail() {
+  const input = document.querySelector('#ash-email');
+  ashEmailTestPending = true;
+  ashEmailTestStatus = { message: 'Test-E-Mail wird gesendet …', kind: '' };
+  renderAshReminder(ashReminder);
+  try {
+    const result = await postJson('/api/ash-reminder', { action: 'testEmail', email: input.value.trim() });
+    ashEmailTestStatus = { message: `Test-E-Mail an ${result.to} gesendet.`, kind: 'success' };
+  } catch (error) {
+    ashEmailTestStatus = { message: error.message, kind: 'error' };
+  } finally {
+    ashEmailTestPending = false;
+    renderAshReminder(ashReminder);
   }
 }
 
@@ -176,6 +300,15 @@ function createMetricRow(metric, hiddenView = false) {
   value.textContent = '–';
   valueCell.append(value);
 
+  const favoriteCell = document.createElement('td');
+  favoriteCell.className = 'favorite-cell';
+  const favoriteButton = document.createElement('button');
+  favoriteButton.type = 'button';
+  favoriteButton.className = 'favorite-button';
+  favoriteButton.addEventListener('click', () => toggleFavorite(metric.key));
+  syncFavoriteButton(favoriteButton, metric.key);
+  favoriteCell.append(favoriteButton);
+
   const curveCell = document.createElement('td');
   curveCell.className = 'curve-cell';
   if (isChartable(metric)) {
@@ -200,15 +333,24 @@ function createMetricRow(metric, hiddenView = false) {
   visibilityButton.addEventListener('click', () => setMetricHidden(metric.key, !hiddenView));
   visibilityCell.append(visibilityButton);
 
-  row.append(name, valueCell, curveCell, visibilityCell);
+  row.append(name, valueCell, favoriteCell, curveCell, visibilityCell);
   if (!liveCells.has(metric.key)) liveCells.set(metric.key, []);
-  liveCells.get(metric.key).push({ row, value, checkbox: curveCell.querySelector('input'), hiddenView });
+  liveCells.get(metric.key).push({ row, value, checkbox: curveCell.querySelector('input'), favoriteButton, hiddenView });
   return row;
 }
+
+function syncFavoriteButton(button, key) {
+  const favorite = favoriteKeys.has(key);
+  button.textContent = favorite ? '★' : '☆';
+  button.classList.toggle('is-favorite', favorite);
+  button.title = favorite ? 'Aus Favoriten entfernen' : 'Zu Favoriten hinzufügen';
+  button.setAttribute('aria-label', `${catalogByKey.get(key)?.label || key} ${button.title}`);
+}
+
 function createLiveTable() {
   const table = document.createElement('table');
   table.className = 'live-table';
-  table.innerHTML = '<colgroup><col class="metric-column"><col class="value-column"><col class="curve-column"><col class="visibility-column"></colgroup><thead><tr><th scope="col">Messgröße</th><th scope="col">Aktuell</th><th scope="col"><span class="sr-only">Kurvenauswahl</span></th><th scope="col"><span class="sr-only">Sichtbarkeit</span></th></tr></thead>';
+  table.innerHTML = '<colgroup><col class="metric-column"><col class="value-column"><col class="favorite-column"><col class="curve-column"><col class="visibility-column"></colgroup><thead><tr><th scope="col">Messgröße</th><th scope="col">Aktuell</th><th scope="col"><span class="sr-only">Favorit</span></th><th scope="col"><span class="sr-only">Kurvenauswahl</span></th><th scope="col"><span class="sr-only">Sichtbarkeit</span></th></tr></thead>';
   const body = document.createElement('tbody');
   table.append(body);
   return { table, body };
@@ -414,6 +556,7 @@ function toggleFavorite(key) {
   if (favoriteKeys.has(key)) favoriteKeys.delete(key);
   else favoriteKeys.add(key);
   saveLocalList('oekofen-monitor-favorites', favoriteKeys);
+  for (const entry of liveCells.get(key) || []) syncFavoriteButton(entry.favoriteButton, key);
   renderPicker();
 }
 
@@ -427,9 +570,20 @@ function setPickerMode(mode) {
   renderPicker();
 }
 
-function setRange(range, button) {
-  activeRange = Number(range);
-  document.querySelectorAll('[data-range]').forEach((item) => item.classList.toggle('is-active', item === button));
+function setRange(range) {
+  chartViewport.setRange(range);
+  document.querySelectorAll('[data-range]').forEach((item) => item.classList.toggle('is-active', Number(item.dataset.range) === chartViewport.range));
+  renderChart();
+}
+
+function zoomChart(factor, anchorFraction = 1) {
+  if (!chartViewport.zoom(factor, anchorFraction)) return;
+  document.querySelectorAll('[data-range]').forEach((item) => item.classList.toggle('is-active', Number(item.dataset.range) === chartViewport.range));
+  renderChart();
+}
+
+function moveChartTime(delta) {
+  chartViewport.pan(delta);
   renderChart();
 }
 
@@ -439,8 +593,8 @@ function timeTick(value) {
 
 async function renderChart() {
   const canvas = document.querySelector('#history-chart');
-  const to = Date.now();
-  const from = to - activeRange;
+  const requestId = ++chartRenderId;
+  const { from, to } = chartViewport.getBounds();
   const query = new URLSearchParams({ from: String(from), to: String(to) });
   for (const key of selectedKeys) query.append('metric', key);
 
@@ -448,6 +602,7 @@ async function renderChart() {
     const response = await fetch(`/api/history?${query}`, { cache: 'no-store' });
     if (!response.ok) throw new Error('Verlauf konnte nicht geladen werden.');
     const result = await response.json();
+    if (requestId !== chartRenderId) return;
     const datasets = [...selectedKeys].map((key, index) => {
       const metric = catalogByKey.get(key);
       const live = latestStatus?.metrics.find((item) => item.key === key);
@@ -456,27 +611,28 @@ async function renderChart() {
       return {
         key,
         binary,
-        label: `${metric.label}${binary ? ' (Min/Max)' : live?.unit ? ` (${live.unit})` : ''}`,
+        yAxisID: binary ? 'binary' : 'y',
+        hidden: !chartVisibility.isVisible(key),
+        label: `${metric.label}${binary ? ' (Ein/Aus)' : live?.unit ? ` (${live.unit})` : ''}`,
         data: (result.series[key] || []).map((point) => ({ x: point.timestamp, y: point.value })),
         borderColor: color,
-        backgroundColor: color,
+        backgroundColor: `${color}18`,
         borderWidth: 2,
-        pointRadius: 1.5,
+        pointRadius: 1,
         pointHoverRadius: 4,
-        tension: 0.22,
+        tension: binary ? 0 : 0.22,
+        stepped: binary,
+        fill: true,
         spanGaps: true,
       };
     });
     const binaryOnly = datasets.length > 0 && datasets.every((dataset) => dataset.binary);
-    const yTick = (value) => {
-      if (!binaryOnly) return value;
-      if (Number(value) === 0) return 'Minimum (Aus)';
-      if (Number(value) === 1) return 'Maximum (Ein)';
-      return '';
-    };
+    const hasBinary = datasets.some((dataset) => dataset.binary);
+    const yTick = (value) => value;
+    const yScales = createChartYScales({ hasBinary, binaryOnly, yTick });
     const tooltipLabel = (context) => {
       if (context.dataset.binary) {
-        return `${context.dataset.label}: ${Number(context.parsed.y) === 1 ? 'Maximum (Ein)' : 'Minimum (Aus)'}`;
+        return `${context.dataset.label}: ${Number(context.parsed.y) === 1 ? 'Ein' : 'Aus'}`;
       }
       return `${context.dataset.label}: ${context.parsed.y}`;
     };
@@ -485,8 +641,8 @@ async function renderChart() {
       chart.data.datasets = datasets;
       chart.options.scales.x.min = from;
       chart.options.scales.x.max = to;
-      chart.options.scales.y.ticks.callback = yTick;
-      chart.options.scales.y.title.text = binaryOnly ? 'Minimum (Aus) / Maximum (Ein)' : 'Wert';
+      chart.options.scales.y = yScales.y;
+      chart.options.scales.binary = yScales.binary;
       chart.options.plugins.tooltip.callbacks.label = tooltipLabel;
       chart.update('none');
     } else {
@@ -500,7 +656,20 @@ async function renderChart() {
           parsing: false,
           interaction: { intersect: false, mode: 'nearest' },
           plugins: {
-            legend: { position: 'bottom', labels: { color: '#28344a', usePointStyle: true, boxWidth: 8, padding: 18 } },
+            legend: {
+              position: 'bottom',
+              labels: { color: '#28344a', usePointStyle: true, boxWidth: 8, padding: 18 },
+              onClick(event, legendItem, legend) {
+                const index = legendItem.datasetIndex;
+                const key = legend.chart.data.datasets[index]?.key;
+                if (!key) return;
+                const visible = !legend.chart.isDatasetVisible(index);
+                chartVisibility.setVisible(key, visible);
+                saveLocalList('oekofen-monitor-chart-hidden', chartVisibility.hiddenKeys());
+                legend.chart.setDatasetVisibility(index, visible);
+                legend.chart.update();
+              },
+            },
             tooltip: { callbacks: {
               title: (items) => items.length ? formatTime(items[0].parsed.x) : '',
               label: tooltipLabel,
@@ -509,29 +678,26 @@ async function renderChart() {
           scales: {
             x: {
               type: 'linear', min: from, max: to,
-              grid: { color: 'rgba(39,60,222,.08)' },
+              grid: { color: 'rgba(31,41,55,.08)' },
               ticks: { color: '#6f7890', maxTicksLimit: 6, callback: timeTick },
               title: { display: true, text: 'Zeit', color: '#28344a', font: { weight: '700' } },
             },
-            y: {
-              grid: { color: 'rgba(39,60,222,.08)' },
-              ticks: { color: '#6f7890', maxTicksLimit: 6, callback: yTick },
-              title: { display: true, text: binaryOnly ? 'Minimum (Aus) / Maximum (Ein)' : 'Wert', color: '#28344a', font: { weight: '700' } },
-            },
+            ...yScales,
           },
         },
       });
     }
 
     const pointCount = datasets.reduce((total, dataset) => total + dataset.data.length, 0);
-    document.querySelector('#chart-meta').textContent = `${pointCount.toLocaleString('de-AT')} Verlaufspunkte`;
+    document.querySelector('#chart-meta').textContent = `${pointCount.toLocaleString('de-AT')} Punkte · ${formatTime(from, { dateStyle: 'short' })} – ${formatTime(to, { dateStyle: 'short' })}`;
   } catch (error) {
-    document.querySelector('#chart-meta').textContent = error.message;
+    if (requestId === chartRenderId) document.querySelector('#chart-meta').textContent = error.message;
   }
 }
 
 function renderStatus(data) {
   latestStatus = data;
+  updateScrewCalculatorMetrics(data.metrics);
   connection.dataset.state = data.connected ? 'online' : 'offline';
   document.querySelector('#connection-label').textContent = data.connected ? 'Anlage erreichbar' : 'Anlage nicht erreichbar';
   document.querySelector('#updated-at').textContent = formatTime(data.updatedAt);
@@ -649,12 +815,42 @@ async function initialize() {
 
 document.querySelector('#device-settings-form').addEventListener('submit', saveDeviceSettings);
 document.querySelector('#fuel-settings-form').addEventListener('submit', saveFuelSettings);
-document.querySelector('#pellet-refill-form').addEventListener('submit', addPelletRefill);
+document.querySelector('#screw-calculator-form').addEventListener('submit', handleScrewCalculatorSubmit);
+document.querySelector('#screw-calculator-form').addEventListener('input', handleScrewCalculatorInput);
+document.querySelector('#heating-value').addEventListener('input', invalidateScrewCalculator);
+document.querySelector('#boiler-efficiency').addEventListener('input', invalidateScrewCalculator);
+document.querySelector('#screw-calculator-apply').addEventListener('click', applyScrewFeedRate);
+document.querySelector('#pellet-stock-form').addEventListener('submit', savePelletStock);
 document.querySelector('#ash-threshold-form').addEventListener('submit', saveAshThreshold);
+document.querySelector('#ash-email-test').addEventListener('click', testAshEmail);
+document.querySelector('#ash-email').addEventListener('input', () => {
+  ashEmailInputDirty = true;
+  ashEmailTestStatus = null;
+  if (ashReminder) renderAshReminder(ashReminder);
+  else updateAshEmailTestButton();
+});
 document.querySelector('#ash-cleared').addEventListener('click', markAshCleared);
 
 document.querySelectorAll('[data-picker-mode]').forEach((tab) => tab.addEventListener('click', () => setPickerMode(tab.dataset.pickerMode)));
-document.querySelectorAll('[data-range]').forEach((button) => button.addEventListener('click', () => setRange(button.dataset.range, button)));
+document.querySelectorAll('[data-range]').forEach((button) => button.addEventListener('click', () => setRange(button.dataset.range)));
+document.querySelector('[data-zoom="in"]').addEventListener('click', () => zoomChart(0.8));
+document.querySelector('[data-zoom="out"]').addEventListener('click', () => zoomChart(1.25));
+document.querySelector('[data-chart-now]').addEventListener('click', () => {
+  chartViewport.goNow();
+  renderChart();
+});
+document.querySelector('#history-chart').addEventListener('wheel', (event) => {
+  if (!chart) return;
+  event.preventDefault();
+  if (event.ctrlKey || event.metaKey) {
+    const bounds = chart.chartArea;
+    if (!bounds || !bounds.width) return;
+    const position = Math.max(0, Math.min(1, (event.offsetX - bounds.left) / bounds.width));
+    zoomChart(Math.exp(event.deltaY * 0.002), position);
+  } else {
+    moveChartTime((event.deltaY || event.deltaX) * chartViewport.range / 600);
+  }
+}, { passive: false });
 document.querySelector('#metric-search').addEventListener('input', renderPicker);
 
 initialize();

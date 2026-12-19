@@ -3,11 +3,17 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#273cde">
+    <meta name="theme-color" content="#e9edf5">
     <title>Ökofen | Anlagenmonitor</title>
-    <link rel="stylesheet" href="/dashboard.css?v=8">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2" sizes="any">
+    <link rel="shortcut icon" href="/favicon.svg?v=2" type="image/svg+xml">
+    <link rel="stylesheet" href="/dashboard.css?v=18">
     <script src="/vendor/chart.umd.js" defer></script>
-    <script src="/dashboard.js?v=9" defer></script>
+    <script src="/pellet-calculator.js?v=1" defer></script>
+    <script src="/chart-viewport.js?v=1" defer></script>
+    <script src="/chart-visibility.js?v=1" defer></script>
+    <script src="/chart-axis.js?v=1" defer></script>
+    <script src="/dashboard.js?v=20" defer></script>
   </head>
   <body>
     <header class="topbar">
@@ -15,6 +21,10 @@
         <span class="brand-mark" aria-hidden="true">Ö</span>
         <span>ÖKOFEN <span class="brand-divider">/</span> LIVE</span>
       </a>
+      <div class="topbar-title">
+        <h1 id="page-title">Anlagenmonitor</h1>
+        <p class="updated">Letzter Abruf <time id="updated-at">Noch keiner</time></p>
+      </div>
       <div class="topbar-right">
         <div class="archive-badge"><span class="archive-glyph" aria-hidden="true">▤</span><span id="archive-size">Archiv wird geladen</span></div>
         <div class="connection" id="connection" data-state="waiting">
@@ -25,29 +35,27 @@
     </header>
 
     <main>
-      <section class="hero" aria-labelledby="page-title">
-        <div class="hero-copy">
-          <p class="eyebrow">PELLETKESSEL · HEIZUNGSÜBERSICHT</p>
-          <h1 id="page-title">Anlagenmonitor</h1>
-          <p class="updated">Letzter Abruf <time id="updated-at">Noch keiner</time><span class="updated-separator">·</span>Minütliche Messung</p>
-        </div>
-        <div class="hero-stamp" aria-hidden="true"><span>ÖK</span><i></i><b>26</b></div>
-        <div class="hero-swoosh" aria-hidden="true"></div>
-      </section>
-
       <div class="notice" id="notice" hidden aria-live="polite"></div>
 
       <section class="workbench" aria-label="Messwertverlauf">
         <div class="trend-panel">
           <div class="panel-heading">
             <div><p class="section-kicker">ZEITREIHE</p><h2>Verlauf</h2></div>
-            <div class="range-control" role="group" aria-label="Zeitraum auswählen">
-              <button type="button" data-range="3600000">1 Std</button>
-              <button type="button" data-range="86400000" class="is-active">24 Std</button>
-              <button type="button" data-range="604800000">7 Tage</button>
-              <button type="button" data-range="2592000000">30 Tage</button>
+            <div class="chart-toolbar">
+              <div class="range-control" role="group" aria-label="Zeitraum auswählen">
+                <button type="button" data-range="3600000">1 Std</button>
+                <button type="button" data-range="86400000" class="is-active">24 Std</button>
+                <button type="button" data-range="604800000">7 Tage</button>
+                <button type="button" data-range="2592000000">30 Tage</button>
+              </div>
+              <div class="chart-actions" role="group" aria-label="Diagramm steuern">
+                <button type="button" data-zoom="out" aria-label="Herauszoomen" title="Herauszoomen">−</button>
+                <button type="button" data-zoom="in" aria-label="Hineinzoomen" title="Hineinzoomen">+</button>
+                <button type="button" data-chart-now aria-label="Zum aktuellen Zeitpunkt springen">Jetzt</button>
+              </div>
             </div>
           </div>
+          <p class="chart-hint">Scrollen verschiebt die Zeit · Strg + Scrollen zoomt am Mauszeiger</p>
           <div class="chart-wrap">
             <canvas id="history-chart" aria-label="Zeitverlauf der ausgewählten Messwerte"></canvas>
             <div class="chart-empty" id="chart-empty">Wähle numerische Messwerte aus. Der Verlauf wächst mit jedem Abruf.</div>
@@ -72,39 +80,53 @@
         </aside>
       </section>
 
-      <section class="live-section" aria-labelledby="live-title">
-        <div class="live-heading">
-          <div><p class="section-kicker">ANLAGENDATEN</p><h2 id="live-title">Live-Messwerte</h2></div>
-          <span class="live-updated" id="attempt-at">Warte auf ersten Messpunkt</span>
-        </div>
-        <div class="group-tabs" id="group-tabs" role="tablist" aria-label="Messwertgruppe">
-          <button type="button" role="tab" aria-selected="true" data-live-group="Alle">Alle</button>
-        </div>
-        <div class="live-tables" id="live-tables"></div>
-      </section>
-
       <section class="pellet-panel" aria-labelledby="pellet-title">
         <div class="pellet-heading">
           <div><p class="section-kicker">BRENNSTOFF</p><h2 id="pellet-title">Leistung &amp; Pelletbilanz</h2></div>
-          <span class="estimate-badge">Schätzung aus Nennleistung × Brennerzeit</span>
+          <span class="estimate-badge">Schätzung aus Einschub- und Pausenzeit</span>
         </div>
         <div class="fuel-summary">
           <div><span>Aktuelle Leistung</span><output id="current-power">– kW</output></div>
           <div><span>Verbrauch geschätzt</span><output id="pellets-consumed">0 kg</output></div>
-          <div><span>Bestand aus Nachfüllungen</span><output id="pellets-stock">Noch keine Nachfüllung</output></div>
-        </div>
-        <div class="pellet-forms">
-          <form id="fuel-settings-form" class="fuel-settings-form">
-            <label><span>Heizwert (kWh/kg)</span><input id="heating-value" type="number" min="1" max="10" step="0.1" value="4.8" required></label>
-            <label><span>Wirkungsgrad (%)</span><input id="boiler-efficiency" type="number" min="1" max="100" step="1" value="90" required></label>
-            <button type="submit">Werte speichern</button>
-          </form>
-          <form id="pellet-refill-form" class="pellet-refill-form">
-            <label><span>Nachgefüllt (kg)</span><input id="pellet-refill-amount" type="number" min="0.1" step="0.1" inputmode="decimal" required></label>
-            <button type="submit">Nachfüllung buchen</button>
+          <form id="pellet-stock-form" class="fuel-stock-form">
+            <label for="pellets-stock">Bestand (kg)</label>
+            <input id="pellets-stock" type="number" min="0" max="100000" step="0.1" inputmode="decimal" required>
+            <button type="submit">Speichern</button>
           </form>
         </div>
-        <p class="pellet-estimate" id="fuel-estimate-note">Leistung und Verbrauch sind Schätzwerte aus der konfigurierten Kesselleistung und Brennerlaufzeit.</p>
+        <div class="pellet-actions">
+          <details class="pellet-settings">
+            <summary>Pellet-Einstellungen</summary>
+            <form id="fuel-settings-form" class="fuel-settings-form">
+              <label><span>Heizwert (kWh/kg)</span><input id="heating-value" type="number" min="1" max="10" step="0.1" value="4.8" required></label>
+              <label><span>Wirkungsgrad (%)</span><input id="boiler-efficiency" type="number" min="1" max="100" step="1" value="90" required></label>
+              <label><span>Fördermenge (kg/Schneckenlaufminute)</span><input id="kg-per-running-minute" type="number" min="0" max="100" step="0.001" required></label>
+              <button type="submit">Werte speichern</button>
+            </form>
+          </details>
+        </div>
+        <details class="screw-calculator">
+          <summary>Schneckenlauf-Minuten-Rechner</summary>
+          <div class="screw-calculator-content">
+            <div class="screw-calculator-heading">
+              <p>Schätzt die Fördermenge je Schneckenlaufminute aus der Kesselleistung und dem Einschubverhältnis. Live-Zeiten können angepasst werden.</p>
+            </div>
+            <form id="screw-calculator-form" class="screw-calculator-form">
+              <label><span>Nennleistung (kW)</span><input id="calculator-nominal-power" type="number" min="0.1" max="100" step="0.1" value="10" required></label>
+              <label><span>Leistungsanteil (%)</span><input id="calculator-power-percent" type="number" min="0.1" max="100" step="0.1" value="70" required></label>
+              <label><span>Einschubzeit (0,1 s)</span><input id="calculator-feed-time" type="number" min="0" step="0.1" required></label>
+              <label><span>Pausenzeit (0,1 s)</span><input id="calculator-pause-time" type="number" min="0" step="0.1" required></label>
+              <button type="submit">Berechnen</button>
+            </form>
+            <div class="screw-calculator-result" aria-live="polite">
+              <output id="screw-calculator-output">Noch nicht berechnet</output>
+              <span id="screw-calculator-details">Einschub- und Pausenzeit werden aus den Live-Werten übernommen.</span>
+              <button type="button" id="screw-calculator-apply" disabled>Wert übernehmen</button>
+            </div>
+            <p class="screw-calculator-note">Näherung: 70 % Reglerleistung werden als 7 kW angenommen; die tatsächliche Kesselleistung kann abweichen. Eine gewogene Kalibrierung ist genauer.</p>
+          </div>
+        </details>
+        <p class="pellet-estimate" id="fuel-estimate-note">Fördermenge pro Schneckenlaufminute kalibrieren. 0 bedeutet: noch kein Kalibrierwert, daher keine Verbrauchsschätzung.</p>
         <p class="pellet-feedback" id="pellet-feedback" role="status">Verbrauch wird ab dem ersten Messpunkt erfasst.</p>
       </section>
 
@@ -118,8 +140,14 @@
             <label for="ash-threshold">Asche entleeren nach (kg Verbrauch)</label>
             <div class="ash-threshold-entry">
               <input id="ash-threshold" name="thresholdKg" type="number" min="1" step="1" inputmode="numeric" required>
-              <button type="submit" class="ash-save">Schwelle speichern</button>
+              <button type="submit" class="ash-save">Einstellungen speichern</button>
             </div>
+            <label for="ash-email">E-Mail für die Erinnerung (optional)</label>
+            <div class="ash-email-entry">
+              <input id="ash-email" type="email" maxlength="254" autocomplete="email" placeholder="name@example.com">
+              <button type="button" class="ash-email-test" id="ash-email-test" disabled>Test-E-Mail senden</button>
+            </div>
+            <p class="ash-email-note" id="ash-email-note" aria-live="polite">SMTP-Zugangsdaten werden serverseitig in .env eingerichtet.</p>
           </form>
           <div class="ash-countdown" id="ash-countdown" aria-live="polite">
             <span>Restverbrauch bis zur Entleerung</span>
@@ -127,6 +155,17 @@
           </div>
           <button type="button" class="ash-cleared" id="ash-cleared">Asche geleert</button>
         </div>
+      </section>
+
+      <section class="live-section" aria-labelledby="live-title">
+        <div class="live-heading">
+          <div><p class="section-kicker">ANLAGENDATEN</p><h2 id="live-title">Live-Messwerte</h2></div>
+          <span class="live-updated" id="attempt-at">Warte auf ersten Messpunkt</span>
+        </div>
+        <div class="group-tabs" id="group-tabs" role="tablist" aria-label="Messwertgruppe">
+          <button type="button" role="tab" aria-selected="true" data-live-group="Alle">Alle</button>
+        </div>
+        <div class="live-tables" id="live-tables"></div>
       </section>
 
       <details class="settings-panel">
