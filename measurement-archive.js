@@ -3,6 +3,7 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 
 const PAGE_SIZE = 4096;
+const FUEL_CONSUMPTION_RETENTION_MS = 3660 * 24 * 60 * 60 * 1000;
 
 class MeasurementArchive {
   constructor(filePath, maxBytes) {
@@ -26,6 +27,16 @@ class MeasurementArchive {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS fuel_consumption_hourly (
+        hour_timestamp INTEGER PRIMARY KEY,
+        consumed_kg REAL NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS fuel_consumption_quarter_hourly (
+        quarter_timestamp INTEGER PRIMARY KEY,
+        consumed_kg REAL NOT NULL
+      );
+      INSERT OR IGNORE INTO fuel_consumption_quarter_hourly (quarter_timestamp, consumed_kg)
+      SELECT hour_timestamp, consumed_kg FROM fuel_consumption_hourly;
     `);
 
     this.insertMeasurement = this.database.prepare(`
@@ -52,6 +63,40 @@ class MeasurementArchive {
     this.setSetting = this.database.prepare(`
       INSERT INTO settings (key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `);
+    this.addQuarterHourlyFuelConsumption = this.database.prepare(`
+      INSERT INTO fuel_consumption_quarter_hourly (quarter_timestamp, consumed_kg) VALUES (?, ?)
+      ON CONFLICT(quarter_timestamp) DO UPDATE SET consumed_kg = consumed_kg + excluded.consumed_kg
+    `);
+    this.fuelConsumptionHistoryQueries = {
+      '15min': this.database.prepare(`
+        SELECT quarter_timestamp AS timestamp, consumed_kg AS consumedKg
+        FROM fuel_consumption_quarter_hourly
+        WHERE quarter_timestamp >= ? AND quarter_timestamp < ?
+        ORDER BY quarter_timestamp
+      `),
+    };
+    for (const [interval, dateFormat] of Object.entries({ year: '%Y', month: '%Y-%m', day: '%Y-%m-%d' })) {
+      this.fuelConsumptionHistoryQueries[interval] = this.database.prepare(`
+        SELECT MIN(quarter_timestamp) AS timestamp, SUM(consumed_kg) AS consumedKg
+        FROM fuel_consumption_quarter_hourly
+        WHERE quarter_timestamp >= ? AND quarter_timestamp < ?
+        GROUP BY strftime('${dateFormat}', quarter_timestamp / 1000.0, 'unixepoch', 'localtime')
+        ORDER BY timestamp
+      `);
+    }
+    this.fuelConsumptionHistoryQueries.hour = this.database.prepare(`
+      SELECT CAST(quarter_timestamp / 3600000 AS INTEGER) * 3600000 AS timestamp, SUM(consumed_kg) AS consumedKg
+      FROM fuel_consumption_quarter_hourly
+      WHERE quarter_timestamp >= ? AND quarter_timestamp < ?
+      GROUP BY CAST(quarter_timestamp / 3600000 AS INTEGER)
+      ORDER BY timestamp
+    `);
+    this.discardOldFuelConsumption = this.database.prepare('DELETE FROM fuel_consumption_quarter_hourly WHERE quarter_timestamp < ?');
+    this.fuelConsumptionTotalQuery = this.database.prepare(`
+      SELECT COALESCE(SUM(consumed_kg), 0) AS consumedKg
+      FROM fuel_consumption_quarter_hourly
+      WHERE quarter_timestamp >= ? AND quarter_timestamp < ?
     `);
   }
 
@@ -101,6 +146,24 @@ class MeasurementArchive {
     const stride = (rows.length - 1) / (maxPoints - 1);
     for (let index = 0; index < maxPoints; index += 1) sampled.push(rows[Math.round(index * stride)]);
     return sampled;
+  }
+
+  fuelConsumptionHistory(from, to, interval = '15min') {
+    const start = Number(from);
+    const end = Number(to);
+    const query = this.fuelConsumptionHistoryQueries[interval];
+    if (!query || !Number.isFinite(start) || !Number.isFinite(end) || start >= end) return [];
+    return query.all(start, end).map((row) => ({
+      timestamp: Number(row.timestamp),
+      consumedKg: Number(row.consumedKg),
+    }));
+  }
+
+  fuelConsumptionTotal(from, to) {
+    const start = Number(from);
+    const end = Number(to);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) return 0;
+    return Number(this.fuelConsumptionTotalQuery.get(start, end).consumedKg) || 0;
   }
 
   getFuelTracking() {
@@ -160,7 +223,7 @@ class MeasurementArchive {
     return this.getFuelTracking();
   }
 
-  updateFuelConsumption(burnerRuntimeHours, feedTime, pauseTime) {
+  updateFuelConsumption(burnerRuntimeHours, feedTime, pauseTime, timestamp = Date.now()) {
     const readDuration = (value) => {
       if (value === null || value === undefined || value === '') return null;
       const duration = Number(value);
@@ -186,7 +249,18 @@ class MeasurementArchive {
     const consumedKg = deltaHours * 60 * dutyCycle * fuel.kgPerRunningMinute;
     if (!Number.isFinite(consumedKg) || consumedKg <= 0) return { deltaHours, dutyCycle, consumedKg: 0 };
     const totalConsumedKg = fuel.totalConsumedKg + consumedKg;
-    this.setSetting.run('pelletsTotalConsumedKg', String(totalConsumedKg));
+    const timestampValue = Number(timestamp);
+    const quarterTimestamp = Math.floor((Number.isFinite(timestampValue) ? timestampValue : Date.now()) / 900000) * 900000;
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      this.setSetting.run('pelletsTotalConsumedKg', String(totalConsumedKg));
+      this.addQuarterHourlyFuelConsumption.run(quarterTimestamp, consumedKg);
+      this.discardOldFuelConsumption.run(quarterTimestamp - FUEL_CONSUMPTION_RETENTION_MS);
+      this.database.exec('COMMIT');
+    } catch (error) {
+      try { this.database.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
     return { deltaHours, dutyCycle, consumedKg };
   }
 

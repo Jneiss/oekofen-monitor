@@ -25,6 +25,41 @@ test('berechnet Verbrauch aus Brennerlaufzeit und Einschubanteil', () => {
   assert.equal(archive.getFuelTracking().totalConsumedKg, 3);
 });
 
+test('archiviert Verbrauch in 15-Minuten-Intervallen und kann nach Stunden gruppieren', () => {
+  const archive = createArchive();
+  const firstHour = new Date(2026, 0, 1, 10).getTime();
+  archive.updateFuelConsumption(1, 2, 8, firstHour);
+  archive.updateFuelConsumption(1.5, 2, 8, firstHour + 5 * 60 * 1000);
+  archive.updateFuelConsumption(1.75, 2, 8, firstHour + 25 * 60 * 1000);
+  archive.updateFuelConsumption(2, 2, 8, firstHour + 60 * 60 * 1000);
+
+  assert.deepEqual(archive.fuelConsumptionHistory(firstHour, firstHour + 2 * 60 * 60 * 1000, '15min'), [
+    { timestamp: firstHour, consumedKg: 3 },
+    { timestamp: firstHour + 15 * 60 * 1000, consumedKg: 1.5 },
+    { timestamp: firstHour + 60 * 60 * 1000, consumedKg: 1.5 },
+  ]);
+  assert.deepEqual(archive.fuelConsumptionHistory(firstHour, firstHour + 2 * 60 * 60 * 1000, 'hour'), [
+    { timestamp: firstHour, consumedKg: 4.5 },
+    { timestamp: firstHour + 60 * 60 * 1000, consumedKg: 1.5 },
+  ]);
+  for (const interval of ['day', 'month', 'year']) {
+    assert.deepEqual(archive.fuelConsumptionHistory(firstHour, firstHour + 2 * 60 * 60 * 1000, interval), [
+      { timestamp: firstHour, consumedKg: 6 },
+    ]);
+  }
+});
+
+test('summiert den Verbrauch nach dem Zeitraum für die Bestandsrückrechnung', () => {
+  const archive = createArchive();
+  const start = new Date(2026, 0, 1, 10).getTime();
+  archive.updateFuelConsumption(1, 2, 8, start);
+  archive.updateFuelConsumption(1.5, 2, 8, start + 5 * 60 * 1000);
+  archive.updateFuelConsumption(2, 2, 8, start + 60 * 60 * 1000);
+
+  assert.equal(archive.fuelConsumptionTotal(start + 15 * 60 * 1000, start + 2 * 60 * 60 * 1000), 3);
+  assert.equal(archive.fuelConsumptionTotal(start, start + 2 * 60 * 60 * 1000), 6);
+});
+
 test('manuell gesetzter Bestand ersetzt den Nachfüllsaldo und sinkt mit weiterem Verbrauch', () => {
   const archive = createArchive();
   archive.addPelletsRefill(30);

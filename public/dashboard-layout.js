@@ -1,7 +1,7 @@
 (function (root) {
   const STORAGE_KEY = 'oekofen-dashboard-layout';
-  const CARD_IDS = ['chart', 'series', 'pellets', 'ash', 'live', 'settings'];
-  const DEFAULT_COLUMNS = { chart: 66, series: 30, pellets: 96, ash: 96, live: 96, settings: 96 };
+  const CARD_IDS = ['chart', 'series', 'pellets', 'consumption', 'ash', 'live', 'settings'];
+  const DEFAULT_COLUMNS = { chart: 66, series: 30, pellets: 96, consumption: 96, ash: 96, live: 96, settings: 96 };
   const MIN_COLUMNS = 12;
   const MAX_COLUMNS = 96;
   const RESIZE_COLUMN_STEP = 3;
@@ -28,6 +28,9 @@
     const order = [...new Set(savedOrder.filter((id) => CARD_IDS.includes(id)))];
     if (order.includes('chart') && !order.includes('series')) {
       order.splice(order.indexOf('chart') + 1, 0, 'series');
+    }
+    if (order.includes('pellets') && !order.includes('consumption')) {
+      order.splice(order.indexOf('pellets') + 1, 0, 'consumption');
     }
     for (const id of CARD_IDS) if (!order.includes(id)) order.push(id);
 

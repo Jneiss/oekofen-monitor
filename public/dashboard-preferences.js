@@ -1,6 +1,7 @@
 (function (root) {
   const LIVE_GROUP_STORAGE_KEY = 'oekofen-monitor-live-group';
   const THEME_STORAGE_KEY = 'oekofen-monitor-theme';
+  const COLLAPSED_WINDOWS_STORAGE_KEY = 'oekofen-monitor-collapsed-windows';
   const THEMES = ['default', 'win95', 'shrek', 'addams'];
 
   function createDashboardPreferences(storage) {
@@ -11,6 +12,37 @@
 
     let activeGroup = 'Alle';
     let activeTheme = 'default';
+
+    function readCollapsedWindows() {
+      try {
+        const saved = getStorage()?.getItem(COLLAPSED_WINDOWS_STORAGE_KEY);
+        if (saved === null || saved === undefined) return null;
+        const parsed = JSON.parse(saved);
+        return Array.isArray(parsed) ? new Set(parsed.filter((id) => typeof id === 'string')) : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function restoreDashboardWindows(windows) {
+      const collapsedWindows = readCollapsedWindows();
+      if (!collapsedWindows) return;
+      windows.forEach(({ id, disclosure }) => {
+        if (typeof id === 'string' && disclosure) disclosure.open = !collapsedWindows.has(id);
+      });
+    }
+
+    function setDashboardWindowOpen(id, isOpen) {
+      if (typeof id !== 'string') return;
+      try {
+        const targetStorage = getStorage();
+        if (!targetStorage) return;
+        const collapsedWindows = readCollapsedWindows() || new Set();
+        if (isOpen) collapsedWindows.delete(id);
+        else collapsedWindows.add(id);
+        targetStorage.setItem(COLLAPSED_WINDOWS_STORAGE_KEY, JSON.stringify([...collapsedWindows]));
+      } catch {}
+    }
 
     function setLiveGroup(group, groups, hasHiddenMetrics) {
       const validGroup = group === 'Alle' || groups.includes(group)
@@ -48,6 +80,8 @@
       setLiveGroup,
       restoreTheme,
       setTheme,
+      restoreDashboardWindows,
+      setDashboardWindowOpen,
       toggleTheme(target) { return setTheme(activeTheme === 'win95' ? 'default' : 'win95', target); },
       theme() { return activeTheme; },
     };

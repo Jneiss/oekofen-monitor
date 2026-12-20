@@ -74,3 +74,31 @@ test('Unbekannte Themes fallen sicher auf das Standard-Theme zurück', () => {
   assert.equal(createDashboardPreferences().setTheme('unknown', target), 'default');
   assert.equal(attributes.has('data-theme'), false);
 });
+
+test('Zu- und aufgeklappte Dashboard-Fenster werden nach dem Laden wiederhergestellt', () => {
+  const storage = createMemoryStorage();
+  const preferences = createDashboardPreferences(storage);
+  preferences.setDashboardWindowOpen('chart', false);
+  preferences.setDashboardWindowOpen('live', false);
+  preferences.setDashboardWindowOpen('series', true);
+
+  const windows = [
+    { id: 'chart', disclosure: { open: true } },
+    { id: 'series', disclosure: { open: false } },
+    { id: 'live', disclosure: { open: true } },
+    { id: 'settings', disclosure: { open: false } },
+  ];
+  createDashboardPreferences(storage).restoreDashboardWindows(windows);
+
+  assert.deepEqual(windows.map(({ disclosure }) => disclosure.open), [false, true, false, true]);
+});
+
+test('Fehlerhafte gespeicherte Fensterzustände lassen die HTML-Standardwerte bestehen', () => {
+  const storage = createMemoryStorage();
+  storage.setItem('oekofen-monitor-collapsed-windows', '{invalid');
+  const windows = [{ id: 'chart', disclosure: { open: true } }];
+
+  createDashboardPreferences(storage).restoreDashboardWindows(windows);
+
+  assert.equal(windows[0].disclosure.open, true);
+});

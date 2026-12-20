@@ -2,6 +2,12 @@ const connection = document.querySelector('#connection');
 const notice = document.querySelector('#notice');
 const dashboardPreferences = createDashboardPreferences();
 dashboardPreferences.restoreTheme(document.documentElement);
+const dashboardWindows = [...document.querySelectorAll('#dashboard-layout > [data-layout-id] details.dashboard-disclosure')]
+  .map((disclosure) => ({ id: disclosure.closest('[data-layout-id]').dataset.layoutId, disclosure }));
+dashboardPreferences.restoreDashboardWindows(dashboardWindows);
+dashboardWindows.forEach(({ id, disclosure }) => {
+  disclosure.addEventListener('toggle', () => dashboardPreferences.setDashboardWindowOpen(id, disclosure.open));
+});
 const themeChromeColors = { default: '#e9edf5', win95: '#008080', shrek: '#dce7c7', addams: '#19171d' };
 document.querySelector('meta[name="theme-color"]').content = themeChromeColors[dashboardPreferences.theme()];
 const catalogByKey = new Map();
@@ -21,10 +27,48 @@ let ashEmailTestPending = false;
 let ashEmailInputDirty = false;
 let groups = [];
 let chart;
+let consumptionChart;
 let pickerMode = 'all';
 let chartRenderId = 0;
+let consumptionRenderId = 0;
 let lastUpdatedAt = null;
 let latestStatus;
+const consumptionRanges = new Set(['years', 'months', 'days', 'hours', '15min']);
+const consumptionRangeStorageKey = 'oekofen-consumption-range';
+const consumptionMeasureKeys = new Set(['consumption', 'stock', 'euro']);
+const consumptionMeasureStorageKey = 'oekofen-consumption-measures';
+const consumptionPriceStorageKey = 'oekofen-consumption-price-per-kg';
+let consumptionRange = (() => {
+  try {
+    const savedRange = localStorage.getItem(consumptionRangeStorageKey);
+    return consumptionRanges.has(savedRange) ? savedRange : 'days';
+  } catch {
+    return 'days';
+  }
+})();
+let selectedConsumptionMeasures = (() => {
+  try {
+    const savedMeasures = JSON.parse(localStorage.getItem(consumptionMeasureStorageKey) || '["consumption"]');
+    return new Set(Array.isArray(savedMeasures) ? savedMeasures.filter((measure) => consumptionMeasureKeys.has(measure)) : ['consumption']);
+  } catch {
+    return new Set(['consumption']);
+  }
+})();
+let consumptionPricePerKg = (() => {
+  try {
+    const savedPrice = localStorage.getItem(consumptionPriceStorageKey);
+    if (savedPrice === null || savedPrice === '') return null;
+    const price = Number(savedPrice);
+    return Number.isFinite(price) && price >= 0 ? price : null;
+  } catch {
+    return null;
+  }
+})();
+const consumptionViewport = createChartViewport(
+  window.buildConsumptionSeries([], consumptionRange).duration,
+  15 * 60 * 1000,
+  3660 * 24 * 60 * 60 * 1000,
+);
 const minChartRange = 60000;
 const maxChartRange = 365 * 86400000;
 const chartViewport = createChartViewport(86400000, minChartRange, maxChartRange);
@@ -62,6 +106,10 @@ const ashUnitMs = {
 };
 function formatKg(value) {
   return new Intl.NumberFormat('de-AT', { maximumFractionDigits: 1 }).format(Number(value) || 0);
+}
+
+function formatEuro(value) {
+  return new Intl.NumberFormat('de-AT', { style: 'currency', currency: 'EUR' }).format(Number(value) || 0);
 }
 
 function formatRate(value) {
@@ -131,6 +179,7 @@ function applyScrewFeedRate() {
 
 function renderFuelTracking(fuel) {
   if (!fuel) return;
+  if (latestStatus) latestStatus = { ...latestStatus, fuel: { ...latestStatus.fuel, ...fuel } };
   document.querySelector('#current-power').textContent = Number.isFinite(fuel.currentPowerKw)
     ? `${formatKg(fuel.currentPowerKw)} kW`
     : '– kW';
@@ -139,14 +188,6 @@ function renderFuelTracking(fuel) {
   if (document.activeElement !== stockInput) {
     stockInput.value = fuel.remainingStockKg === null ? '' : Number(fuel.remainingStockKg.toFixed(1));
   }
-  document.querySelector('#fuel-estimate-note').textContent = !Number.isFinite(fuel.feedDutyCycle)
-    ? 'Einschub- oder Pausenzeit vom Gerät nicht verfügbar.'
-    : fuel.feedDutyCycle === 0
-      ? 'Einschubzeit und Pausenzeit sind 0: aktuell keine Pelletförderung.'
-      : fuel.kgPerRunningMinute > 0
-        ? `Geschätzt mit ${formatRate(fuel.kgPerRunningMinute)} kg je Schneckenlaufminute, ${formatKg(fuel.feedDutyCycle * 100)} % Einschubanteil, ${formatKg(fuel.heatingValueKwhPerKg)} kWh/kg und ${formatKg(fuel.efficiencyPercent)} % Wirkungsgrad.`
-        : 'Fördermenge je Schneckenlaufminute noch nicht kalibriert; Verbrauch und Leistung werden nicht geschätzt.';
-
   const heatingValue = document.querySelector('#heating-value');
   const efficiency = document.querySelector('#boiler-efficiency');
   const feedRate = document.querySelector('#kg-per-running-minute');
@@ -229,6 +270,7 @@ async function savePelletStock(event) {
   try {
     const fuel = await postJson('/api/pellets', { action: 'setStock', stockKg: Number(input.value) });
     renderFuelTracking({ ...latestStatus?.fuel, ...fuel });
+    renderConsumptionChart();
     showPelletFeedback('Bestand gespeichert.');
   } catch (error) {
     showPelletFeedback(error.message, true);
@@ -599,6 +641,191 @@ function timeTick(value) {
   return new Intl.DateTimeFormat('de-AT', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' }).format(new Date(value));
 }
 
+function setConsumptionRange(range) {
+  if (!consumptionRanges.has(range)) return;
+  consumptionRange = range;
+  consumptionViewport.setRange(window.buildConsumptionSeries([], range).duration);
+  try { localStorage.setItem(consumptionRangeStorageKey, range); } catch {}
+  document.querySelectorAll('[data-consumption-range]').forEach((button) => {
+    const active = button.dataset.consumptionRange === range;
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  renderConsumptionChart();
+}
+
+function setConsumptionMeasure(measure) {
+  if (!consumptionMeasureKeys.has(measure)) return;
+  if (selectedConsumptionMeasures.has(measure)) selectedConsumptionMeasures.delete(measure);
+  else selectedConsumptionMeasures.add(measure);
+  try { localStorage.setItem(consumptionMeasureStorageKey, JSON.stringify([...selectedConsumptionMeasures])); } catch {}
+  document.querySelectorAll('[data-consumption-measure]').forEach((button) => {
+    const active = selectedConsumptionMeasures.has(button.dataset.consumptionMeasure);
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  renderConsumptionChart();
+}
+
+async function renderConsumptionChart() {
+  const now = Date.now();
+  const requestId = ++consumptionRenderId;
+  const bounds = consumptionViewport.getBounds(now);
+  const view = window.buildConsumptionSeries([], consumptionRange, now, bounds);
+  const query = new URLSearchParams({ from: String(view.from), to: String(view.to), interval: view.interval });
+  const empty = document.querySelector('#consumption-empty');
+  const meta = document.querySelector('#consumption-meta');
+
+  try {
+    const response = await fetch(`/api/pellet-consumption?${query}`, { cache: 'no-store' });
+    if (!response.ok) throw new Error('Verbrauchsdaten konnten nicht geladen werden.');
+    const result = await response.json();
+    if (requestId !== consumptionRenderId) return;
+    const consumption = window.buildConsumptionSeries(result.samples, consumptionRange, now, bounds);
+    const remainingStockKg = latestStatus?.fuel?.remainingStockKg ?? null;
+    const measures = window.buildConsumptionMetrics(
+      consumption.periods,
+      remainingStockKg,
+      consumptionPricePerKg,
+      result.futureConsumedKg,
+    );
+    const theme = dashboardPreferences.theme();
+    const colors = theme === 'win95' ? win95ChartColors
+      : theme === 'shrek' ? shrekChartColors : theme === 'addams' ? addamsChartColors : defaultChartColors;
+    const textColor = theme === 'win95' ? '#000000' : theme === 'addams' ? '#e9e1eb' : theme === 'shrek' ? '#26351d' : '#28344a';
+    const tickColor = theme === 'win95' ? '#202020' : theme === 'addams' ? '#b6aabb' : theme === 'shrek' ? '#64734f' : '#6f7890';
+    const gridColor = theme === 'win95' ? 'rgba(0,0,0,.2)'
+      : theme === 'addams' ? 'rgba(255,255,255,.13)' : theme === 'shrek' ? 'rgba(57,86,42,.16)' : 'rgba(31,41,55,.08)';
+    const hasStock = remainingStockKg !== null && Number.isFinite(Number(remainingStockKg));
+    const hasPrice = consumptionPricePerKg !== null && Number.isFinite(consumptionPricePerKg);
+    const datasets = [];
+    if (selectedConsumptionMeasures.has('consumption')) {
+      datasets.push({
+        measure: 'consumption',
+        label: 'Verbrauch',
+        data: measures.consumptionKg,
+        backgroundColor: colors[0],
+        borderColor: colors[0],
+        borderWidth: 1,
+        borderRadius: theme === 'win95' ? 0 : 4,
+        maxBarThickness: 26,
+        yAxisID: 'y',
+      });
+    }
+    if (selectedConsumptionMeasures.has('stock') && hasStock) {
+      datasets.push({
+        type: 'line',
+        measure: 'stock',
+        label: 'Bestand (Schätzung)',
+        data: measures.stockKg,
+        backgroundColor: colors[1],
+        borderColor: colors[1],
+        borderWidth: 2,
+        pointRadius: 1,
+        pointHoverRadius: 4,
+        tension: 0,
+        fill: false,
+        spanGaps: false,
+        yAxisID: 'y',
+      });
+    }
+    if (selectedConsumptionMeasures.has('euro') && hasPrice) {
+      datasets.push({
+        measure: 'euro',
+        label: 'Kosten',
+        data: measures.costEuro,
+        backgroundColor: colors[2],
+        borderColor: colors[2],
+        borderWidth: 1,
+        borderRadius: theme === 'win95' ? 0 : 4,
+        maxBarThickness: 26,
+        yAxisID: 'euro',
+      });
+    }
+
+    const hasKgSeries = datasets.some((dataset) => dataset.yAxisID === 'y');
+    const hasEuroSeries = datasets.some((dataset) => dataset.yAxisID === 'euro');
+    const scales = {
+      x: { grid: { color: gridColor }, ticks: { color: tickColor, maxTicksLimit: consumptionRange === '15min' ? 12 : 15, maxRotation: 0 } },
+      y: {
+        display: hasKgSeries,
+        beginAtZero: true,
+        grid: { color: gridColor },
+        ticks: { color: tickColor, callback: (value) => formatKg(value) },
+        title: { display: hasKgSeries, text: 'kg', color: textColor, font: { weight: '700' } },
+      },
+    };
+    if (hasEuroSeries) {
+      scales.euro = {
+        beginAtZero: true,
+        position: 'right',
+        grid: { drawOnChartArea: false },
+        ticks: { color: tickColor, callback: (value) => formatEuro(value) },
+        title: { display: true, text: '€', color: textColor, font: { weight: '700' } },
+      };
+    }
+    const tooltipLabel = (context) => context.dataset.measure === 'euro'
+      ? `${context.dataset.label}: ${formatEuro(context.parsed.y)}`
+      : `${context.dataset.label}: ${formatKg(context.parsed.y)} kg`;
+    const hasVisibleData = consumption.totalKg > 0 && (hasKgSeries || hasEuroSeries)
+      || selectedConsumptionMeasures.has('stock') && hasStock;
+    empty.hidden = hasVisibleData;
+    if (!hasVisibleData) {
+      empty.textContent = selectedConsumptionMeasures.has('euro') && !hasPrice
+        ? 'Kilopreis eingeben, um Eurokosten anzuzeigen.'
+        : selectedConsumptionMeasures.has('stock') && !hasStock
+          ? 'Für die Bestandskurve zuerst einen Bestand in der Pelletbilanz eintragen.'
+          : selectedConsumptionMeasures.size === 0
+            ? 'Alle Diagrammwerte sind ausgeblendet.'
+            : 'Noch keine Verbrauchsdaten. Die Erfassung beginnt, sobald eine Schneckenförderung kalibriert ist.';
+    }
+    const summary = [`${formatTime(bounds.from)} – ${formatTime(bounds.to)}`];
+    if (selectedConsumptionMeasures.has('consumption')) summary.push(`${formatKg(consumption.totalKg)} kg`);
+    if (selectedConsumptionMeasures.has('stock') && hasStock) summary.push(`Bestand ${formatKg(remainingStockKg)} kg`);
+    if (selectedConsumptionMeasures.has('euro')) summary.push(hasPrice ? formatEuro(measures.totalEuro) : 'Preis fehlt');
+    meta.textContent = summary.join(' · ');
+    if (consumptionChart) {
+      consumptionChart.data.labels = consumption.periods.map((period) => period.label);
+      consumptionChart.data.datasets = datasets;
+      consumptionChart.options.scales = scales;
+      consumptionChart.options.scales.x.ticks.color = tickColor;
+      consumptionChart.options.plugins.tooltip.callbacks.label = tooltipLabel;
+      consumptionChart.update('none');
+      return;
+    }
+
+    consumptionChart = new Chart(document.querySelector('#consumption-chart'), {
+      type: 'bar',
+      data: { labels: consumption.periods.map((period) => period.label), datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: { callbacks: { label: tooltipLabel } },
+        },
+        scales,
+      },
+    });
+  } catch (error) {
+    if (requestId !== consumptionRenderId) return;
+    empty.hidden = false;
+    empty.textContent = error.message;
+    meta.textContent = 'Daten konnten nicht geladen werden';
+  }
+}
+
+function zoomConsumptionChart(factor, anchorFraction = 1) {
+  if (!consumptionViewport.zoom(factor, anchorFraction)) return;
+  renderConsumptionChart();
+}
+
+function moveConsumptionChart(delta) {
+  consumptionViewport.pan(delta);
+  renderConsumptionChart();
+}
+
 async function renderChart() {
   const canvas = document.querySelector('#history-chart');
   const requestId = ++chartRenderId;
@@ -723,7 +950,6 @@ function renderStatus(data) {
   connection.dataset.state = data.connected ? 'online' : 'offline';
   document.querySelector('#connection-label').textContent = data.connected ? 'Anlage erreichbar' : 'Anlage nicht erreichbar';
   document.querySelector('#updated-at').textContent = formatTime(data.updatedAt);
-  document.querySelector('#attempt-at').textContent = data.lastAttemptAt ? `Letzter Versuch ${formatTime(data.lastAttemptAt)}` : 'Warte auf ersten Messpunkt';
   if (data.archive) document.querySelector('#archive-size').textContent = `${formatBytes(data.archive.sizeBytes)} / ${formatBytes(data.archive.maxBytes)}`;
   if (data.ashReminder) renderAshReminder(data.ashReminder);
   if (data.fuel) renderFuelTracking(data.fuel);
@@ -741,6 +967,7 @@ function renderStatus(data) {
   if (interfaceReady && data.updatedAt && data.updatedAt !== lastUpdatedAt) {
     lastUpdatedAt = data.updatedAt;
     renderChart();
+    renderConsumptionChart();
   }
 }
 
@@ -828,6 +1055,7 @@ async function initialize() {
     renderPicker();
     interfaceReady = true;
     renderChart();
+    renderConsumptionChart();
   } catch (error) {
     notice.hidden = false;
     notice.dataset.kind = 'error';
@@ -843,7 +1071,10 @@ themeSelect.value = dashboardPreferences.theme();
 themeSelect.addEventListener('change', () => {
   dashboardPreferences.setTheme(themeSelect.value, document.documentElement);
   document.querySelector('meta[name="theme-color"]').content = themeChromeColors[dashboardPreferences.theme()];
-  if (interfaceReady) renderChart();
+  if (interfaceReady) {
+    renderChart();
+    renderConsumptionChart();
+  }
 });
 document.querySelector('#fuel-settings-form').addEventListener('submit', saveFuelSettings);
 document.querySelector('#screw-calculator-form').addEventListener('submit', handleScrewCalculatorSubmit);
@@ -864,6 +1095,49 @@ document.querySelector('#ash-cleared').addEventListener('click', markAshCleared)
 
 document.querySelectorAll('[data-picker-mode]').forEach((tab) => tab.addEventListener('click', () => setPickerMode(tab.dataset.pickerMode)));
 document.querySelectorAll('[data-range]').forEach((button) => button.addEventListener('click', () => setRange(button.dataset.range)));
+document.querySelectorAll('[data-consumption-range]').forEach((button) => {
+  const active = button.dataset.consumptionRange === consumptionRange;
+  button.classList.toggle('is-active', active);
+  button.setAttribute('aria-pressed', String(active));
+  button.addEventListener('click', () => setConsumptionRange(button.dataset.consumptionRange));
+});
+document.querySelectorAll('[data-consumption-measure]').forEach((button) => {
+  const active = selectedConsumptionMeasures.has(button.dataset.consumptionMeasure);
+  button.classList.toggle('is-active', active);
+  button.setAttribute('aria-pressed', String(active));
+  button.addEventListener('click', () => setConsumptionMeasure(button.dataset.consumptionMeasure));
+});
+const consumptionPriceInput = document.querySelector('#consumption-price');
+if (consumptionPricePerKg !== null) consumptionPriceInput.value = String(consumptionPricePerKg);
+consumptionPriceInput.addEventListener('change', () => {
+  const value = consumptionPriceInput.value.trim();
+  const price = value === '' ? null : Number(value);
+  if (price !== null && (!Number.isFinite(price) || price < 0 || price > 1000)) return;
+  consumptionPricePerKg = price;
+  try {
+    if (price === null) localStorage.removeItem(consumptionPriceStorageKey);
+    else localStorage.setItem(consumptionPriceStorageKey, String(price));
+  } catch {}
+  renderConsumptionChart();
+});
+document.querySelector('[data-consumption-zoom="in"]').addEventListener('click', () => zoomConsumptionChart(0.8));
+document.querySelector('[data-consumption-zoom="out"]').addEventListener('click', () => zoomConsumptionChart(1.25));
+document.querySelector('[data-consumption-now]').addEventListener('click', () => {
+  consumptionViewport.goNow();
+  renderConsumptionChart();
+});
+document.querySelector('#consumption-chart').addEventListener('wheel', (event) => {
+  if (!consumptionChart) return;
+  event.preventDefault();
+  if (event.ctrlKey || event.metaKey) {
+    const bounds = consumptionChart.chartArea;
+    if (!bounds || !bounds.width) return;
+    const position = Math.max(0, Math.min(1, (event.offsetX - bounds.left) / bounds.width));
+    zoomConsumptionChart(Math.exp(event.deltaY * 0.002), position);
+  } else {
+    moveConsumptionChart((event.deltaY || event.deltaX) * consumptionViewport.range / 600);
+  }
+}, { passive: false });
 document.querySelector('[data-zoom="in"]').addEventListener('click', () => zoomChart(0.8));
 document.querySelector('[data-zoom="out"]').addEventListener('click', () => zoomChart(1.25));
 document.querySelector('[data-chart-now]').addEventListener('click', () => {

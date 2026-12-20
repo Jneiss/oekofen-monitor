@@ -46,6 +46,7 @@ password = storedDeviceSettings.password;
 const powerMetric = { key: 'estimatedPower', label: 'Leistung', type: 'number', groups: ['Leistung'], unit: 'kW', chartable: true };
 const deviceSources = [...new Set(catalog.map((metric) => metric.source))];
 const chartableKeys = new Set([...catalog.map((metric) => metric.key), powerMetric.key]);
+const fuelConsumptionRetentionMs = 3660 * 24 * 60 * 60 * 1000;
 
 function withAshEmailStatus(reminder) {
   return {
@@ -257,6 +258,7 @@ async function pollDevice() {
     burnerRuntimeHours,
     feedTime?.available ? feedTime.numericValue : null,
     pauseTime?.available ? pauseTime.numericValue : null,
+    timestamp,
   );
   const fuelTracking = archive.getFuelTracking();
   const currentPowerKw = estimateThermalPowerKw(runtimeUpdate.dutyCycle, fuelTracking);
@@ -425,6 +427,30 @@ const server = http.createServer(async (request, response) => {
   }
   if (requestUrl.pathname === '/api/pellets' && request.method === 'GET') {
     return sendJson(response, { ...archive.getFuelTracking(), ...(state.fuel || {}) });
+  }
+  if (requestUrl.pathname === '/api/pellet-consumption' && request.method === 'GET') {
+    const now = Date.now();
+    const interval = requestUrl.searchParams.get('interval') || 'day';
+    if (!['year', 'month', 'day', 'hour', '15min'].includes(interval)) {
+      return sendJson(response, { error: 'Die Verbrauchsauflösung ist ungültig.' }, 400);
+    }
+    const requestedFrom = requestUrl.searchParams.has('from')
+      ? Number(requestUrl.searchParams.get('from')) : now - 31 * 24 * 60 * 60 * 1000;
+    const requestedTo = requestUrl.searchParams.has('to')
+      ? Number(requestUrl.searchParams.get('to')) : now;
+    if (!Number.isFinite(requestedFrom) || !Number.isFinite(requestedTo) || requestedFrom > requestedTo) {
+      return sendJson(response, { error: 'Der Zeitraum für den Pelletverbrauch ist ungültig.' }, 400);
+    }
+    if (requestedTo - requestedFrom > fuelConsumptionRetentionMs + 24 * 60 * 60 * 1000) {
+      return sendJson(response, { error: 'Der angeforderte Zeitraum ist zu groß.' }, 400);
+    }
+    const from = Math.max(requestedFrom, now - fuelConsumptionRetentionMs);
+    const to = Math.min(requestedTo, now + 15 * 60 * 1000);
+    const futureConsumedKg = to < now ? archive.fuelConsumptionTotal(to, now) : 0;
+    return sendJson(response, {
+      samples: archive.fuelConsumptionHistory(from, to, interval),
+      futureConsumedKg,
+    });
   }
   if (requestUrl.pathname === '/api/pellets' && request.method === 'POST') {
     let payload;

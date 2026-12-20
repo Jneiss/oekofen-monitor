@@ -7,15 +7,16 @@
     <title>Ökofen | Anlagenmonitor</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2" sizes="any">
     <link rel="shortcut icon" href="/favicon.svg?v=2" type="image/svg+xml">
-    <link rel="stylesheet" href="/dashboard.css?v=46">
+    <link rel="stylesheet" href="/dashboard.css?v=55">
     <script src="/vendor/chart.umd.js" defer></script>
     <script src="/pellet-calculator.js?v=1" defer></script>
     <script src="/chart-viewport.js?v=1" defer></script>
     <script src="/chart-visibility.js?v=1" defer></script>
     <script src="/chart-axis.js?v=1" defer></script>
-    <script src="/dashboard-layout.js?v=7" defer></script>
-    <script src="/dashboard-preferences.js?v=2" defer></script>
-    <script src="/dashboard.js?v=23" defer></script>
+    <script src="/dashboard-layout.js?v=8" defer></script>
+    <script src="/dashboard-preferences.js?v=3" defer></script>
+    <script src="/daily-consumption.js?v=4" defer></script>
+    <script src="/dashboard.js?v=30" defer></script>
   </head>
   <body>
     <header class="topbar">
@@ -108,9 +109,6 @@
         <details class="dashboard-disclosure" open>
           <summary class="pellet-heading">
             <div><h2 id="pellet-title">Leistung &amp; Pelletbilanz</h2></div>
-            <div class="pellet-heading-actions">
-              <span class="estimate-badge">Schätzung aus Einschub- und Pausenzeit</span>
-            </div>
           </summary>
           <div class="dashboard-disclosure-body">
             <div class="fuel-summary">
@@ -154,8 +152,47 @@
                 <p class="screw-calculator-note">Näherung: 70 % Reglerleistung werden als 7 kW angenommen; die tatsächliche Kesselleistung kann abweichen. Eine gewogene Kalibrierung ist genauer.</p>
               </div>
             </details>
-            <p class="pellet-estimate" id="fuel-estimate-note">Fördermenge pro Schneckenlaufminute kalibrieren. 0 bedeutet: noch kein Kalibrierwert, daher keine Verbrauchsschätzung.</p>
             <p class="pellet-feedback" id="pellet-feedback" role="status">Verbrauch wird ab dem ersten Messpunkt erfasst.</p>
+          </div>
+        </details>
+        <div class="dashboard-layout-control-host" data-layout-control-host></div>
+      </section>
+
+      <section class="daily-consumption-panel dashboard-card" data-layout-id="consumption" data-layout-label="Verbrauch" aria-labelledby="consumption-title">
+        <details class="dashboard-disclosure" open>
+          <summary class="panel-heading">
+            <div><h2 id="consumption-title">Verbrauch</h2></div>
+          </summary>
+          <div class="dashboard-disclosure-body">
+            <p class="consumption-note">Geschätzter Verbrauch aus der Pelletbilanz · Bestand rückgerechnet aus dem aktuellen Wert; historische Nachfüllungen sind nicht erfasst.</p>
+            <div class="consumption-toolbar-controls">
+              <div class="chart-actions" role="group" aria-label="Verbrauchsdiagramm steuern">
+                <button type="button" data-consumption-zoom="out" aria-label="Verbrauchsdiagramm herauszoomen" title="Herauszoomen">−</button>
+                <button type="button" data-consumption-zoom="in" aria-label="Verbrauchsdiagramm hineinzoomen" title="Hineinzoomen">+</button>
+                <button type="button" data-consumption-now aria-label="Verbrauchsdiagramm zum aktuellen Zeitpunkt springen">Jetzt</button>
+              </div>
+              <div class="range-control consumption-range-control" role="group" aria-label="Verbrauchszeitraum auswählen">
+                <button type="button" data-consumption-range="years" aria-pressed="false">Jahre</button>
+                <button type="button" data-consumption-range="months" aria-pressed="false">Monate</button>
+                <button type="button" data-consumption-range="days" class="is-active" aria-pressed="true">Tage</button>
+                <button type="button" data-consumption-range="hours" aria-pressed="false">Stunden</button>
+                <button type="button" data-consumption-range="15min" aria-pressed="false">15 Min</button>
+              </div>
+              <div class="consumption-measure-controls">
+                <div class="range-control" role="group" aria-label="Diagrammwerte ein- oder ausblenden">
+                  <button type="button" data-consumption-measure="consumption" aria-pressed="true" class="is-active">Verbrauch</button>
+                  <button type="button" data-consumption-measure="stock" aria-pressed="false">Bestand</button>
+                  <button type="button" data-consumption-measure="euro" aria-pressed="false">Euro</button>
+                </div>
+                <label class="consumption-price-control" for="consumption-price"><span>€/kg</span><input id="consumption-price" type="number" min="0" max="1000" step="0.01" inputmode="decimal" placeholder="Preis" aria-label="Kosten pro Kilogramm Pellets in Euro"></label>
+              </div>
+            </div>
+            <p class="consumption-hint">Scrollen verschiebt die Zeit · Strg + Scrollen zoomt am Mauszeiger</p>
+            <div class="consumption-chart-wrap">
+              <canvas id="consumption-chart" aria-label="Pelletverbrauch in Kilogramm"></canvas>
+              <div class="consumption-empty" id="consumption-empty" role="status">Noch keine Verbrauchsdaten. Die Erfassung beginnt, sobald eine Schneckenförderung kalibriert ist.</div>
+            </div>
+            <p class="consumption-meta" id="consumption-meta">Letzte 30 Tage · 0 kg</p>
           </div>
         </details>
         <div class="dashboard-layout-control-host" data-layout-control-host></div>
@@ -196,9 +233,6 @@
         <details class="dashboard-disclosure" open>
           <summary class="live-heading">
             <div><h2 id="live-title">Live-Messwerte</h2></div>
-            <div class="live-heading-actions">
-              <span class="live-updated" id="attempt-at">Warte auf ersten Messpunkt</span>
-            </div>
           </summary>
           <div class="dashboard-disclosure-body">
             <div class="group-tabs" id="group-tabs" role="tablist" aria-label="Messwertgruppe">
