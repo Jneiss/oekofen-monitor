@@ -5,13 +5,20 @@
     return '';
   }
 
-  function createChartYScales({ hasBinary = false, binaryOnly = false, yTick = (value) => value } = {}) {
+  function createChartYScales({
+    hasBinary = false,
+    binaryOnly = false,
+    yTick = (value) => value,
+    textColor = '#6f7890',
+    titleColor = '#28344a',
+    gridColor = 'rgba(31,41,55,.08)',
+  } = {}) {
     return {
       y: {
         display: !binaryOnly,
-        grid: { color: 'rgba(31,41,55,.08)' },
-        ticks: { color: '#6f7890', maxTicksLimit: 6, callback: yTick },
-        title: { display: !binaryOnly, text: 'Wert', color: '#28344a', font: { weight: '700' } },
+        grid: { color: gridColor },
+        ticks: { color: textColor, maxTicksLimit: 6, callback: yTick },
+        title: { display: !binaryOnly, text: 'Wert', color: titleColor, font: { weight: '700' } },
       },
       binary: {
         type: 'linear',
@@ -20,7 +27,7 @@
         position: binaryOnly ? 'left' : 'right',
         display: hasBinary,
         grid: { drawOnChartArea: false },
-        ticks: { color: '#6f7890', stepSize: 1, maxTicksLimit: 3, callback: binaryStateTick },
+        ticks: { color: textColor, stepSize: 1, maxTicksLimit: 3, callback: binaryStateTick },
         title: { display: false, text: 'Ein/Aus' },
       },
     };

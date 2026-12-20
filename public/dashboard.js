@@ -1,8 +1,15 @@
 const connection = document.querySelector('#connection');
 const notice = document.querySelector('#notice');
+const dashboardPreferences = createDashboardPreferences();
+dashboardPreferences.restoreTheme(document.documentElement);
+const themeChromeColors = { default: '#e9edf5', win95: '#008080', shrek: '#dce7c7', addams: '#19171d' };
+document.querySelector('meta[name="theme-color"]').content = themeChromeColors[dashboardPreferences.theme()];
 const catalogByKey = new Map();
 const liveCells = new Map();
-const chartColors = ['#19b77a', '#8b5cf6', '#ef476f', '#f59e25', '#32a9e8', '#f472b6', '#10a981', '#a78bfa'];
+const defaultChartColors = ['#19b77a', '#8b5cf6', '#ef476f', '#f59e25', '#32a9e8', '#f472b6', '#10a981', '#a78bfa'];
+const win95ChartColors = ['#000080', '#008000', '#800000', '#800080', '#008080', '#ff0000', '#808000', '#000000'];
+const shrekChartColors = ['#4d8c3c', '#d2a73c', '#98552d', '#658f45', '#b5c76d', '#75432d', '#87a64a', '#3c6531'];
+const addamsChartColors = ['#c19ad4', '#d2b56f', '#a94b59', '#8c7c9a', '#82a6a0', '#d48372', '#b38ac8', '#e9e1eb'];
 const favoriteKeys = new Set(loadLocalList('oekofen-monitor-favorites'));
 const selectedKeys = new Set(loadLocalList('oekofen-monitor-selected'));
 const hiddenMetricKeys = new Set(loadLocalList('oekofen-monitor-hidden'));
@@ -410,10 +417,11 @@ function buildLiveTables() {
   tabs.querySelector('[data-live-group="Alle"]').addEventListener('click', () => setActiveGroup('Alle'));
   syncMetricVisibility();
   updateHiddenTab();
-  setActiveGroup('Alle');
+  setActiveGroup(dashboardPreferences.restoreLiveGroup(groups, hiddenMetricKeys.size > 0));
 }
 
 function setActiveGroup(group) {
+  group = dashboardPreferences.setLiveGroup(group, groups, hiddenMetricKeys.size > 0);
   document.querySelectorAll('[data-live-group]').forEach((tab) => {
     const active = tab.dataset.liveGroup === group;
     tab.classList.toggle('is-active', active);
@@ -603,6 +611,16 @@ async function renderChart() {
     if (!response.ok) throw new Error('Verlauf konnte nicht geladen werden.');
     const result = await response.json();
     if (requestId !== chartRenderId) return;
+    const theme = dashboardPreferences.theme();
+    const isWindows95 = theme === 'win95';
+    const isShrek = theme === 'shrek';
+    const isAddams = theme === 'addams';
+    const chartColors = isWindows95 ? win95ChartColors
+      : isShrek ? shrekChartColors : isAddams ? addamsChartColors : defaultChartColors;
+    const chartTextColor = isWindows95 ? '#000000' : isAddams ? '#e9e1eb' : isShrek ? '#26351d' : '#28344a';
+    const chartTickColor = isWindows95 ? '#202020' : isAddams ? '#b6aabb' : isShrek ? '#64734f' : '#6f7890';
+    const chartGridColor = isWindows95 ? 'rgba(0,0,0,.2)'
+      : isAddams ? 'rgba(255,255,255,.13)' : isShrek ? 'rgba(57,86,42,.16)' : 'rgba(31,41,55,.08)';
     const datasets = [...selectedKeys].map((key, index) => {
       const metric = catalogByKey.get(key);
       const live = latestStatus?.metrics.find((item) => item.key === key);
@@ -629,7 +647,7 @@ async function renderChart() {
     const binaryOnly = datasets.length > 0 && datasets.every((dataset) => dataset.binary);
     const hasBinary = datasets.some((dataset) => dataset.binary);
     const yTick = (value) => value;
-    const yScales = createChartYScales({ hasBinary, binaryOnly, yTick });
+    const yScales = createChartYScales({ hasBinary, binaryOnly, yTick, textColor: chartTickColor, titleColor: chartTextColor, gridColor: chartGridColor });
     const tooltipLabel = (context) => {
       if (context.dataset.binary) {
         return `${context.dataset.label}: ${Number(context.parsed.y) === 1 ? 'Ein' : 'Aus'}`;
@@ -643,6 +661,10 @@ async function renderChart() {
       chart.options.scales.x.max = to;
       chart.options.scales.y = yScales.y;
       chart.options.scales.binary = yScales.binary;
+      chart.options.scales.x.grid.color = chartGridColor;
+      chart.options.scales.x.ticks.color = chartTickColor;
+      chart.options.scales.x.title.color = chartTextColor;
+      chart.options.plugins.legend.labels.color = chartTextColor;
       chart.options.plugins.tooltip.callbacks.label = tooltipLabel;
       chart.update('none');
     } else {
@@ -658,7 +680,7 @@ async function renderChart() {
           plugins: {
             legend: {
               position: 'bottom',
-              labels: { color: '#28344a', usePointStyle: true, boxWidth: 8, padding: 18 },
+              labels: { color: chartTextColor, usePointStyle: true, boxWidth: 8, padding: 18 },
               onClick(event, legendItem, legend) {
                 const index = legendItem.datasetIndex;
                 const key = legend.chart.data.datasets[index]?.key;
@@ -678,9 +700,9 @@ async function renderChart() {
           scales: {
             x: {
               type: 'linear', min: from, max: to,
-              grid: { color: 'rgba(31,41,55,.08)' },
-              ticks: { color: '#6f7890', maxTicksLimit: 6, callback: timeTick },
-              title: { display: true, text: 'Zeit', color: '#28344a', font: { weight: '700' } },
+              grid: { color: chartGridColor },
+              ticks: { color: chartTickColor, maxTicksLimit: 6, callback: timeTick },
+              title: { display: true, text: 'Zeit', color: chartTextColor, font: { weight: '700' } },
             },
             ...yScales,
           },
@@ -813,7 +835,16 @@ async function initialize() {
   }
 }
 
+createDashboardLayout(document.querySelector('#dashboard-layout'));
+
 document.querySelector('#device-settings-form').addEventListener('submit', saveDeviceSettings);
+const themeSelect = document.querySelector('#theme-select');
+themeSelect.value = dashboardPreferences.theme();
+themeSelect.addEventListener('change', () => {
+  dashboardPreferences.setTheme(themeSelect.value, document.documentElement);
+  document.querySelector('meta[name="theme-color"]').content = themeChromeColors[dashboardPreferences.theme()];
+  if (interfaceReady) renderChart();
+});
 document.querySelector('#fuel-settings-form').addEventListener('submit', saveFuelSettings);
 document.querySelector('#screw-calculator-form').addEventListener('submit', handleScrewCalculatorSubmit);
 document.querySelector('#screw-calculator-form').addEventListener('input', handleScrewCalculatorInput);
